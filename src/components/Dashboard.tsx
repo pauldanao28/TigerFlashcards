@@ -936,40 +936,31 @@ export default function Dashboard() {
         </section>
       )}
 
-      {/* Deck Stats — Mastered/Struggling/Avg Reflex/Avg Accuracy, moved here from
-          Cards; all four now come from get_dashboard_data itself (see its migration)
-          instead of a client-side full-deck fetch, so this stays as cheap as the rest
-          of Home. */}
-      {data.deck_size > 0 && (
-        <div className="mx-4 mt-3 bg-white rounded-2xl p-4 border border-slate-100 shadow-sm">
-          <p className="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-3">Deck Stats</p>
+      {/* Performance — separate from the four exclusive learning stages above.
+          Struggling remains an internal flag / Cards-page insight, not a fifth
+          learning category. These two metrics still use the existing Dashboard RPC. */}
+      {data.deck_size > 0 && (data.avg_reflex_seconds != null || data.avg_accuracy != null) && (
+        <section className="mx-4 mt-3 bg-white rounded-2xl p-4 border border-slate-100 shadow-sm" aria-label="Study performance">
+          <p className="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-3">Study Performance</p>
           <div className="grid grid-cols-2 gap-3 text-center">
-            <div>
-              <p className="text-xl font-black text-emerald-600 tabular-nums">{data.mastered_count}</p>
-              <p className="text-[9px] font-black uppercase tracking-widest text-slate-500 mt-0.5">Mastered</p>
+            <div className="min-w-0 rounded-xl bg-amber-50/70 px-2 py-4">
+              <p className="text-2xl sm:text-3xl font-black text-amber-600 tabular-nums">
+                {data.avg_reflex_seconds != null ? `${data.avg_reflex_seconds.toFixed(1)}s` : "—"}
+              </p>
+              <p className="text-[9px] sm:text-[10px] font-black uppercase tracking-wide text-slate-500 mt-2">Avg Reflex Speed</p>
             </div>
-            <div>
-              <p className="text-xl font-black text-rose-600 tabular-nums">{data.struggling_count}</p>
-              <p className="text-[9px] font-black uppercase tracking-widest text-slate-500 mt-0.5">Struggling</p>
+            <div className="min-w-0 rounded-xl bg-indigo-50/70 px-2 py-4">
+              <p className="text-2xl sm:text-3xl font-black text-indigo-600 tabular-nums">
+                {data.avg_accuracy != null ? `${data.avg_accuracy}%` : "—"}
+              </p>
+              <p className="text-[9px] sm:text-[10px] font-black uppercase tracking-wide text-slate-500 mt-2">Avg Accuracy</p>
             </div>
-            {data.avg_reflex_seconds != null && (
-              <div>
-                <p className="text-xl font-black text-amber-600 tabular-nums">{data.avg_reflex_seconds.toFixed(1)}s</p>
-                <p className="text-[9px] font-black uppercase tracking-widest text-slate-500 mt-0.5">Avg Reflex Speed</p>
-              </div>
-            )}
-            {data.avg_accuracy != null && (
-              <div>
-                <p className="text-xl font-black text-indigo-600 tabular-nums">{data.avg_accuracy}%</p>
-                <p className="text-[9px] font-black uppercase tracking-widest text-slate-500 mt-0.5">Avg Accuracy</p>
-              </div>
-            )}
           </div>
-        </div>
+        </section>
       )}
 
       {/* Directional Comparison — JP→EN (recognition) vs EN→JP (recall), moved here
-          from Cards. Restyled to match the light cards around it (Deck Stats, Badges)
+          from Cards. Restyled to match the light cards around it (Study Performance, Badges)
           instead of the dark hero-card treatment it had on Cards, where it stood alone
           rather than sandwiched between two white cards. */}
       {(data.jp_tries + data.en_tries) > 0 && (
