@@ -1428,6 +1428,16 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     );
     setCards(updatedCards);
     setSessionNewMastered((prev) => prev + 1);
+    // "I Know This" seeds mastery immediately, so it must count toward
+    // today's 20 mastered just like a normal review crossing the mastery bar.
+    // Count the card once (not once per direction); do not count synthetic
+    // Pass grades as 10 real reviews or advance the daily streak.
+    setMasteredToday((prev) => prev + 1);
+    if (masteredToday < MASTERED_GOAL && masteredToday + 1 >= MASTERED_GOAL) {
+      enqueueExtra({ kind: "mastered", count: MASTERED_GOAL }, `mastered_${singaporeDay()}`);
+    }
+    supabase.rpc("increment_mastery_count", { target_user_id: user.id })
+      .then(({ error }) => { if (error) console.error("Error incrementing mastery count:", error); });
 
     const level = currentCard.jlpt_level ?? "N5";
     const levelMastered = updatedCards.filter(c =>
@@ -1458,7 +1468,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       scores_json: newScores,
       updated_at: new Date().toISOString(),
     }).then(({ pendingCount }) => setPendingSyncCount(pendingCount));
-  }, [currentCard, user, cards, language, jlptFilters, posFilters, inStatusFilter, showHints, setCardMasteryToast]);
+  }, [currentCard, user, cards, language, jlptFilters, posFilters, inStatusFilter, showHints, setCardMasteryToast, masteredToday]);
 
   // Rolling cap: starring a 31st word bumps whichever one has been starred longest,
   // rather than blocking the action or requiring the user to manage the count by hand.
