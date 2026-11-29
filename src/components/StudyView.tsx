@@ -2839,8 +2839,6 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                   {LEARNING_STATUS_LABEL[getCardLearningStatus(currentCard)]}
                 </span>
                 <span className="whitespace-nowrap">
-                  {language === "jp" ? `🇯🇵 ${t.recognition}` : `🇺🇸 ${t.recall}`}
-                  {" · "}
                   {currentCard.scores?.[language === "jp" ? "jp_to_en" : "en_to_jp"]?.percent || 0}% {t.accuracy}
                 </span>
                 {recentCardReviews?.cardId === currentCard.id &&
