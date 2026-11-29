@@ -53,6 +53,7 @@ interface ProfileScores {
   daily_quests_enabled: boolean;
   still_learning: number;
   mastered_count: number;
+  learning_stages?: { new: number; learning: number; familiar: number; mastered: number };
   struggling_count: number;
   avg_reflex_seconds: number | null;
   avg_accuracy: number | null;
@@ -450,6 +451,7 @@ export default function Dashboard() {
         daily_quests_enabled: raw.daily_quests_enabled ?? true,
         still_learning: raw.still_learning ?? 0,
         mastered_count: raw.mastered_count ?? 0,
+        learning_stages: raw.learning_stages ?? undefined,
         struggling_count: raw.struggling_count ?? 0,
         avg_reflex_seconds: raw.avg_reflex_seconds ?? null,
         avg_accuracy: raw.avg_accuracy ?? null,
@@ -894,6 +896,48 @@ export default function Dashboard() {
             })}
           </div>
         </div>
+      )}
+
+      {/* Whole-deck learning stages. Counts come from the same server-side
+          get_dashboard_data scan as Mastered, so no full-deck browser download.
+          A missing learning_stages field means the SQL migration is not yet applied;
+          don't display fabricated zero counts. */}
+      {data.deck_size > 0 && data.learning_stages && (
+        <section className="mx-4 mt-3 bg-white rounded-2xl p-4 border border-slate-100 shadow-sm" aria-label="Learning progress by stage">
+          <div className="flex items-center justify-between gap-3 mb-3">
+            <div>
+              <p className="text-[10px] font-black uppercase tracking-widest text-slate-500">Learning Progress</p>
+              <p className="text-[10px] text-slate-400 font-medium mt-1">Where your cards stand across the whole deck</p>
+            </div>
+            <span className="shrink-0 text-[10px] font-black text-slate-500 tabular-nums">{data.deck_size.toLocaleString()} total</span>
+          </div>
+          <div className="space-y-3">
+            {([
+              { key: "new", label: "New", fill: "bg-slate-400" },
+              { key: "learning", label: "Learning", fill: "bg-amber-400" },
+              { key: "familiar", label: "Familiar", fill: "bg-indigo-500" },
+              { key: "mastered", label: "Mastered", fill: "bg-emerald-500" },
+            ] as const).map((stage) => {
+              const count = Number(data.learning_stages?.[stage.key] ?? 0);
+              const pct = Math.round(100 * count / data.deck_size);
+              return (
+                <div key={stage.key}>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="text-[11px] font-black text-slate-700">{stage.label}</span>
+                    <span className="text-[11px] font-bold text-slate-500 tabular-nums">
+                      {count.toLocaleString()} <span className="text-slate-400">· {pct}%</span>
+                    </span>
+                  </div>
+                  <div className="h-2.5 w-full rounded-full bg-slate-100 overflow-hidden"
+                    role="progressbar" aria-label={stage.label} aria-valuenow={count} aria-valuemin={0} aria-valuemax={data.deck_size}>
+                    <div className={`h-full rounded-full transition-all duration-500 ${stage.fill}`}
+                      style={{ width: `${100 * count / data.deck_size}%` }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
       )}
 
       {/* Deck Stats — Mastered/Struggling/Avg Reflex/Avg Accuracy, moved here from
