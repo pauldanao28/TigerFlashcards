@@ -25,6 +25,7 @@ import { useAppAlert } from "@/context/AlertContext";
 import Auth from "@/components/Auth";
 import Logo from "@/components/Logo";
 import Flashcard from "@/components/Flashcard";
+import { getCardLearningStatus, LEARNING_STATUS_LABEL, LEARNING_STATUS_STYLE } from "@/lib/cardLearningStatus";
 import MiniFlashcard from "@/components/MiniFlashcard";
 import OnboardingModal from "@/components/OnboardingModal";
 import LoadingScreen from "@/components/LoadingScreen";
@@ -1910,9 +1911,12 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           >
             <Filter size={13} />
           </button>
-          <span className="flex-1 min-w-0 text-[9px] font-black text-slate-400 uppercase tracking-widest truncate text-center">
-            {currentCard?.scores?.[language === "jp" ? "jp_to_en" : "en_to_jp"]?.percent ?? 0}% {t.accuracy}
-          </span>
+          <div className="flex-1 min-w-0 flex items-center justify-center gap-1.5 overflow-hidden">
+            {currentCard && <span className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[8px] font-black uppercase ${LEARNING_STATUS_STYLE[getCardLearningStatus(currentCard)]}`}>{LEARNING_STATUS_LABEL[getCardLearningStatus(currentCard)]}</span>}
+            <span className="min-w-0 text-[9px] font-black text-slate-400 uppercase truncate">
+              {currentCard?.scores?.[language === "jp" ? "jp_to_en" : "en_to_jp"]?.percent ?? 0}% {t.accuracy}
+            </span>
+          </div>
           <button
             onClick={() => setLanguage((l) => (l === "jp" ? "en" : "jp"))}
             title={language === "jp" ? t.recognition : t.recall}
@@ -2831,6 +2835,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
             {/* Compact per-card last ten results, oldest to newest; blanks mean no review yet. */}
             {!dataLoading && cards.length > 0 && currentCard && (
               <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[10px] font-black text-slate-400 text-center">
+                <span className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-wide ${LEARNING_STATUS_STYLE[getCardLearningStatus(currentCard)]}`} title="Overall learning status based on Recognition and Recall">
+                  {LEARNING_STATUS_LABEL[getCardLearningStatus(currentCard)]}
+                </span>
                 <span className="whitespace-nowrap">
                   {language === "jp" ? `🇯🇵 ${t.recognition}` : `🇺🇸 ${t.recall}`}
                   {" · "}
