@@ -1922,7 +1922,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
             <Filter size={13} />
           </button>
           <div className="flex-1 min-w-0 flex items-center justify-center gap-1.5 overflow-hidden">
-            {currentCard && <span className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[8px] font-black uppercase ${LEARNING_STATUS_STYLE[getCardLearningStatus(currentCard)]}`}>{LEARNING_STATUS_LABEL[getCardLearningStatus(currentCard)]}</span>}
+            {currentCard && <span className={`shrink-0 rounded-full border px-2 py-1 text-[10px] leading-none font-black uppercase ${LEARNING_STATUS_STYLE[getCardLearningStatus(currentCard)]}`}>{LEARNING_STATUS_LABEL[getCardLearningStatus(currentCard)]}</span>}
             <span className="min-w-0 text-[9px] font-black text-slate-400 uppercase truncate">
               {currentCard?.scores?.[language === "jp" ? "jp_to_en" : "en_to_jp"]?.percent ?? 0}% {t.accuracy}
             </span>
@@ -2869,7 +2869,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                   )}
                 </div>
                 <span
-                  className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-wide ${LEARNING_STATUS_STYLE[getCardLearningStatus(currentCard)]}`}
+                  className={`inline-flex shrink-0 items-center rounded-full border px-3 py-1 text-xs leading-tight font-black uppercase tracking-wide ${LEARNING_STATUS_STYLE[getCardLearningStatus(currentCard)]}`}
                   title="Overall learning status based on Recognition and Recall"
                 >
                   {LEARNING_STATUS_LABEL[getCardLearningStatus(currentCard)]}
