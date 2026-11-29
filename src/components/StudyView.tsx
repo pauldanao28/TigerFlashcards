@@ -2832,32 +2832,38 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
               )}
             </div>
 
-            {/* Compact per-card last ten results, oldest to newest; blanks mean no review yet. */}
+            {/* Performance metrics on the first row; learning stage below, centered.
+                Keep the status visible even before recent-review history loads. */}
             {!dataLoading && cards.length > 0 && currentCard && (
-              <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[10px] font-black text-slate-400 text-center">
-                <span className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-wide ${LEARNING_STATUS_STYLE[getCardLearningStatus(currentCard)]}`} title="Overall learning status based on Recognition and Recall">
+              <div className="flex w-full flex-col items-center gap-1.5 text-[10px] font-black text-slate-400 text-center">
+                <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1">
+                  <span className="whitespace-nowrap">
+                    {currentCard.scores?.[language === "jp" ? "jp_to_en" : "en_to_jp"]?.percent || 0}% {t.accuracy}
+                  </span>
+                  {recentCardReviews?.cardId === currentCard.id &&
+                    recentCardReviews.direction === (language === "jp" ? "jp_to_en" : "en_to_jp") && (
+                    <div className="inline-flex items-center gap-1" role="img"
+                      aria-label={`Last ${recentCardReviews.results.length} reviews, oldest to newest: ${recentCardReviews.results.map(p => p ? "correct" : "incorrect").join(", ") || "none"}`}
+                      title="Last 10 reviews · green correct, red incorrect · oldest to newest">
+                      {Array.from({ length: 10 }, (_, i) => {
+                        const result = recentCardReviews.results[i];
+                        return <span key={i} aria-hidden="true"
+                          className={`h-1.5 w-1.5 sm:h-2 sm:w-2 shrink-0 rounded-full ${result === undefined ? "bg-slate-200" : result ? "bg-emerald-500" : "bg-rose-500"}`} />;
+                      })}
+                    </div>
+                  )}
+                  {!!currentCard.reflex_attempts && (
+                    <span className="font-black text-amber-500 whitespace-nowrap">
+                      ⚡{((currentCard.reflex_time_total_ms ?? 0) / currentCard.reflex_attempts / 1000).toFixed(1)}s
+                    </span>
+                  )}
+                </div>
+                <span
+                  className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-wide ${LEARNING_STATUS_STYLE[getCardLearningStatus(currentCard)]}`}
+                  title="Overall learning status based on Recognition and Recall"
+                >
                   {LEARNING_STATUS_LABEL[getCardLearningStatus(currentCard)]}
                 </span>
-                <span className="whitespace-nowrap">
-                  {currentCard.scores?.[language === "jp" ? "jp_to_en" : "en_to_jp"]?.percent || 0}% {t.accuracy}
-                </span>
-                {recentCardReviews?.cardId === currentCard.id &&
-                  recentCardReviews.direction === (language === "jp" ? "jp_to_en" : "en_to_jp") && (
-                  <div className="inline-flex items-center gap-1" role="img"
-                    aria-label={`Last ${recentCardReviews.results.length} reviews, oldest to newest: ${recentCardReviews.results.map(p => p ? "correct" : "incorrect").join(", ") || "none"}`}
-                    title="Last 10 reviews · green correct, red incorrect · oldest to newest">
-                    {Array.from({ length: 10 }, (_, i) => {
-                      const result = recentCardReviews.results[i];
-                      return <span key={i} aria-hidden="true"
-                        className={`h-1.5 w-1.5 sm:h-2 sm:w-2 shrink-0 rounded-full ${result === undefined ? "bg-slate-200" : result ? "bg-emerald-500" : "bg-rose-500"}`} />;
-                    })}
-                  </div>
-                )}
-                {!!currentCard.reflex_attempts && (
-                  <span className="font-black text-amber-500 whitespace-nowrap">
-                    ⚡{((currentCard.reflex_time_total_ms ?? 0) / currentCard.reflex_attempts / 1000).toFixed(1)}s
-                  </span>
-                )}
               </div>
             )}
           </div>
