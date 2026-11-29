@@ -911,28 +911,24 @@ export default function Dashboard() {
             </div>
             <span className="shrink-0 text-[10px] font-black text-slate-500 tabular-nums">{data.deck_size.toLocaleString()} total</span>
           </div>
-          <div className="space-y-3">
+          <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
             {([
-              { key: "new", label: "New", fill: "bg-slate-400" },
-              { key: "learning", label: "Learning", fill: "bg-amber-400" },
-              { key: "familiar", label: "Familiar", fill: "bg-indigo-500" },
-              { key: "mastered", label: "Mastered", fill: "bg-emerald-500" },
+              { key: "new", label: "New", bg: "bg-slate-50", border: "border-slate-200", number: "text-slate-700" },
+              { key: "learning", label: "Learning", bg: "bg-amber-50", border: "border-amber-200", number: "text-amber-700" },
+              { key: "familiar", label: "Familiar", bg: "bg-indigo-50", border: "border-indigo-200", number: "text-indigo-700" },
+              { key: "mastered", label: "Mastered", bg: "bg-emerald-50", border: "border-emerald-200", number: "text-emerald-700" },
             ] as const).map((stage) => {
               const count = Number(data.learning_stages?.[stage.key] ?? 0);
               const pct = Math.round(100 * count / data.deck_size);
               return (
-                <div key={stage.key}>
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <span className="text-[11px] font-black text-slate-700">{stage.label}</span>
-                    <span className="text-[11px] font-bold text-slate-500 tabular-nums">
-                      {count.toLocaleString()} <span className="text-slate-400">· {pct}%</span>
-                    </span>
-                  </div>
-                  <div className="h-2.5 w-full rounded-full bg-slate-100 overflow-hidden"
-                    role="progressbar" aria-label={stage.label} aria-valuenow={count} aria-valuemin={0} aria-valuemax={data.deck_size}>
-                    <div className={`h-full rounded-full transition-all duration-500 ${stage.fill}`}
-                      style={{ width: `${100 * count / data.deck_size}%` }} />
-                  </div>
+                <div
+                  key={stage.key}
+                  className={`min-w-0 rounded-2xl border ${stage.border} ${stage.bg} px-3 py-4 flex flex-col items-center justify-center text-center`}
+                  aria-label={`${stage.label}: ${pct}% of deck, ${count} cards`}
+                >
+                  <p className="text-[10px] uppercase tracking-widest font-black text-slate-600">{stage.label}</p>
+                  <p className={`mt-2 text-3xl sm:text-4xl leading-none font-black tracking-tight tabular-nums ${stage.number}`}>{pct}%</p>
+                  <p className="mt-2 text-[11px] font-bold text-slate-500 tabular-nums">{count.toLocaleString()} cards</p>
                 </div>
               );
             })}
