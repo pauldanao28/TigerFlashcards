@@ -16,6 +16,7 @@ import KnownWordsTriage, { TriageCard } from "@/components/KnownWordsTriage";
 import AddWordsSheet from "@/components/AddWordsSheet";
 import DuplicatesSheet from "@/components/DuplicatesSheet";
 import CardDetailModal from "@/components/CardDetailModal";
+import { getCardLearningStatus, LEARNING_STATUS_LABEL, LEARNING_STATUS_STYLE } from "@/lib/cardLearningStatus";
 import CardsFilterModal from "@/components/CardsFilterModal";
 import { cardMatchesMetadata, availableSituationTags, type CardType } from "@/lib/cardMetadata";
 import { findDuplicates, skipDeckDuplicates } from "@/lib/duplicates";
@@ -2283,18 +2284,21 @@ function StatsContent() {
                       </span>
                     )}
                     {(() => {
-                      const status = cardScoreStatus(card);
-                      if (!status) return null;
+                      const stage = getCardLearningStatus(card);
+                      const struggling = cardScoreStatus(card) === "struggling";
                       return (
-                        <span
-                          className={`ml-1.5 text-[9px] px-1.5 py-0.5 rounded-md border font-black uppercase tracking-tighter ${
-                            status === "mastered"
-                              ? "bg-emerald-50 text-emerald-600 border-emerald-200"
-                              : "bg-rose-50 text-rose-600 border-rose-200"
-                          }`}
-                        >
-                          {status === "mastered" ? t.mastered : t.struggling}
-                        </span>
+                        <>
+                          {!(stage === "new" && isNew) && (
+                            <span className={`ml-1.5 text-[9px] px-1.5 py-0.5 rounded-md border font-black uppercase tracking-tighter ${LEARNING_STATUS_STYLE[stage]}`}>
+                              {LEARNING_STATUS_LABEL[stage]}
+                            </span>
+                          )}
+                          {struggling && (
+                            <span className="ml-1.5 text-[9px] px-1.5 py-0.5 rounded-md border font-black uppercase tracking-tighter bg-rose-50 text-rose-600 border-rose-200">
+                              {t.struggling}
+                            </span>
+                          )}
+                        </>
                       );
                     })()}
                     {quickFilter === "slowReflex" && avgReflexSeconds(card) != null && (
@@ -2394,6 +2398,14 @@ function StatsContent() {
                             {card.jlpt_level}
                           </span>
                         )}
+                        {(() => {
+                          const stage = getCardLearningStatus(card);
+                          return !(stage === "new" && isNew) ? (
+                            <span className={`ml-1.5 text-[10px] px-2 py-0.5 rounded-md border font-black uppercase tracking-tighter ${LEARNING_STATUS_STYLE[stage]}`}>
+                              {LEARNING_STATUS_LABEL[stage]}
+                            </span>
+                          ) : null;
+                        })()}
                         {quickFilter === "slowReflex" && avgReflexSeconds(card) != null && (
                           <span className="ml-1.5 text-[10px] px-2 py-0.5 rounded-md border font-black uppercase tracking-tighter bg-amber-50 text-amber-600 border-amber-200">
                             🐌 {avgReflexSeconds(card)!.toFixed(1)}s avg ×{card.reflex_attempts}
