@@ -59,14 +59,14 @@ export default function AchievementCelebration({
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
-        className="fixed inset-0 z-[300] bg-slate-900/95 backdrop-blur-md flex items-center justify-center p-6"
+        className="fixed inset-0 z-[300] bg-slate-900/95 backdrop-blur-md flex items-center justify-center p-4 sm:p-6"
       >
         <motion.div
           initial={{ scale: 0.85, opacity: 0, y: 36 }}
           animate={{ scale: 1, opacity: 1, y: 0 }}
           exit={{ scale: 0.9, opacity: 0 }}
           transition={{ type: "spring", stiffness: 300, damping: 26 }}
-          className="bg-white rounded-[2.5rem] w-full max-w-sm p-8 flex flex-col items-center gap-6 shadow-2xl text-center"
+          className="bg-white rounded-[2.5rem] w-full max-w-sm p-6 sm:p-8 flex flex-col items-center gap-5 sm:gap-6 shadow-2xl text-center max-h-[calc(100dvh-2rem)] overflow-y-auto"
         >
           <motion.div
             initial={{ scale: 0, rotate: -20 }}
@@ -82,6 +82,7 @@ export default function AchievementCelebration({
           </div>
           <div className="w-full flex flex-col gap-3">
             <ShareButton
+              preview
               params={params}
               caption={caption}
               className="bg-indigo-600 text-white shadow-lg shadow-indigo-200"
