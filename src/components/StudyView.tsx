@@ -601,6 +601,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // Pending referrals (tg_referrer) are processed app-wide by AccountSetupGuard now.
 
   const [environmentFailed, setEnvironmentFailed] = useState(false);
+  const [environmentError, setEnvironmentError] = useState("");
   const [environmentAttempt, setEnvironmentAttempt] = useState(0);
   // --- 3. Profile & Deck Fetching (The "Waterfall" Start) ---
   useEffect(() => {
@@ -608,8 +609,15 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
     let cancelled = false;
     const controller = new AbortController();
-    const timer = setTimeout(() => { controller.abort(); if (!cancelled) setEnvironmentFailed(true); }, 15000);
+    const timer = setTimeout(() => {
+      controller.abort();
+      if (!cancelled) {
+        setEnvironmentError("The profile or deck request timed out. Try again.");
+        setEnvironmentFailed(true);
+      }
+    }, 25000);
     setEnvironmentFailed(false);
+    setEnvironmentError("");
     const fetchUserEnvironment = async () => {
       // Fetch Profile & Deck in parallel for speed
       const sgToday = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
@@ -633,10 +641,24 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       ]);
       clearTimeout(timer);
       if (cancelled || controller.signal.aborted) return;
-      if (profileRes.error || deckRes.error) {
-        console.error("Study environment load failed:", profileRes.error ?? deckRes.error);
+      if (profileRes.error) console.error("Study profile load failed:", profileRes.error);
+      if (deckRes.error) console.error("Study default deck load failed:", deckRes.error);
+      // Preferences are optional when a valid deck is available. Do not lock a
+      // returning learner out of Study simply because profile metadata failed.
+      // The default deck, unlike profile preferences, is required to fetch cards.
+      if (deckRes.error && !defaultDeckId) {
+        setEnvironmentError(`Deck lookup failed (${deckRes.error.code || "network"}). Please retry.`);
         setEnvironmentFailed(true);
         return;
+      }
+      if (profileRes.error && !deckRes.data && !defaultDeckId) {
+        setEnvironmentError(`Profile lookup failed (${profileRes.error.code || "network"}). Please retry.`);
+        setEnvironmentFailed(true);
+        return;
+      }
+      if (profileRes.error && (deckRes.data || defaultDeckId)) {
+        setPrefsLoaded(true);
+        setHasOnboarded(true);
       }
 
       if (profileRes.data) {
@@ -696,12 +718,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         });
 
         // Hint Logic
-        if (
-          !p.has_onboarded ||
-          localStorage.getItem("show_first_timer_hint") === "true"
-        ) {
-          setShowHints(true);
-        }
+        let firstTimerHint = false;
+        try { firstTimerHint = localStorage.getItem("show_first_timer_hint") === "true"; } catch {}
+        if (!p.has_onboarded || firstTimerHint) setShowHints(true);
 
       }
 
@@ -709,13 +728,21 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
       if (deckRes.data) {
         setDefaultDeckId(deckRes.data.id);
-      } else {
-        // If deck missing but onboarded, we have an issue. Handled by dataLoading state.
-        setDefaultDeckId(null);
+      } else if (!deckRes.error) {
+        // A successful lookup found no deck. Do not discard an offline cached
+        // deck if the server response has temporarily become inconsistent.
+        if (!defaultDeckId) setDefaultDeckId(null);
       }
     };
 
-    void fetchUserEnvironment().catch(err => { clearTimeout(timer); if (!cancelled) { console.error("Profile/deck load failed:", err); setEnvironmentFailed(true); } });
+    void fetchUserEnvironment().catch(err => {
+      clearTimeout(timer);
+      if (!cancelled && !controller.signal.aborted) {
+        console.error("Profile/deck load failed:", err);
+        setEnvironmentError(err instanceof Error ? err.message : "Unknown profile/deck error");
+        setEnvironmentFailed(true);
+      }
+    });
     return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
   }, [user?.id, environmentAttempt]);
 
@@ -1913,7 +1940,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // Show full-screen loading until the first deck fetch completes
   if (!hasLoadedOnce) {
     if (deckLoadError) return <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4 px-6 text-center"><p className="font-bold text-slate-800">Unable to load your complete deck.</p><button className="rounded-xl bg-indigo-600 px-6 py-3 font-bold text-white" onClick={() => void fetchInitialData()}>Retry</button></div>;
-    if (environmentFailed) return <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4 px-6 text-center"><p className="font-bold text-slate-800">Unable to load your cards.</p><p className="text-sm text-slate-500">Check your connection and try again.</p><button className="rounded-xl bg-indigo-600 px-6 py-3 font-bold text-white" onClick={() => setEnvironmentAttempt(n => n + 1)}>Retry</button></div>;
+    if (environmentFailed) return <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4 px-6 text-center"><p className="font-bold text-slate-800">Unable to load your cards.</p><p className="text-sm text-slate-500">{environmentError || "Unable to reach the profile or deck service. Please retry."}</p><button className="rounded-xl bg-indigo-600 px-6 py-3 font-bold text-white" onClick={() => setEnvironmentAttempt(n => n + 1)}>Retry</button></div>;
     return <LoadingScreen />;
   }
 
