@@ -331,6 +331,7 @@ export default function Dashboard() {
   const [doneTodayQuizzes, setDoneTodayQuizzes] = useState({ reading: false, listening: false, grammar: false });
   const [isSocialOpen, setIsSocialOpen] = useState(false);
   const [isStreakShareOpen, setIsStreakShareOpen] = useState(false);
+  const [isReviewsShareOpen, setIsReviewsShareOpen] = useState(false);
   const [badgeQueue, setBadgeQueue] = useState<string[]>([]);
   const [achievementQueue, setAchievementQueue] = useState<ExtraCelebration[]>([]);
   const [isStatsShareOpen, setIsStatsShareOpen] = useState(false);
@@ -598,7 +599,13 @@ export default function Dashboard() {
             const pct = Math.min(daily_count / REVIEW_TARGET, 1);
             const done = pct >= 1;
             return (
-              <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${done ? "bg-emerald-50 border-emerald-100" : "bg-slate-50 border-slate-100"}`}>
+              <button
+                type="button"
+                disabled={!done}
+                onClick={() => setIsReviewsShareOpen(true)}
+                aria-label={done ? "Share your 100 reviews achievement" : `${daily_count} of 100 reviews today`}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${done ? "bg-emerald-50 border-emerald-100 active:scale-95 transition-transform cursor-pointer" : "bg-slate-50 border-slate-100 cursor-default"}`}
+              >
                 <svg width="28" height="28" viewBox="0 0 36 36" className="-rotate-90">
                   <circle cx="18" cy="18" r={radius} fill="none" strokeWidth="3.5" className="stroke-slate-100" />
                   <circle
@@ -618,7 +625,8 @@ export default function Dashboard() {
                     {done ? `${REVIEW_TARGET}/${REVIEW_TARGET} ✓` : `${daily_count}/${REVIEW_TARGET}`}
                   </span>
                 </div>
-              </div>
+                {done && <Share2 size={11} className="text-emerald-500" />}
+              </button>
             );
           })()}
         </div>
@@ -1429,6 +1437,41 @@ export default function Dashboard() {
               />
               <button
                 onClick={() => setIsStreakShareOpen(false)}
+                className="mt-4 text-[10px] font-black uppercase tracking-widest text-slate-500"
+              >
+                Close
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Reopen the 100 Reviewed share card from Home once today's goal is met. */}
+      <AnimatePresence>
+        {isReviewsShareOpen && daily_count >= REVIEW_TARGET && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setIsReviewsShareOpen(false)}
+            className="fixed inset-0 z-[300] bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-6"
+          >
+            <motion.div
+              initial={{ scale: 0.92, y: 20 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-[2rem] w-full max-w-xs max-h-[90dvh] overflow-y-auto p-6 flex flex-col gap-3 shadow-2xl"
+            >
+              <p className="text-center text-[10px] font-black uppercase tracking-widest text-slate-500">Share your 100 reviews</p>
+              <ShareButton
+                preview
+                params={{ kind: "reviews" }}
+                caption="🔁 I reviewed 100 Japanese cards today on FlashKado! Join me:"
+                className="bg-indigo-600 text-white shadow-lg shadow-indigo-200"
+              />
+              <button
+                onClick={() => setIsReviewsShareOpen(false)}
                 className="mt-4 text-[10px] font-black uppercase tracking-widest text-slate-500"
               >
                 Close
