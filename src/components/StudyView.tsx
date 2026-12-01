@@ -613,32 +613,31 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     const fetchUserEnvironment = async () => {
       // Fetch Profile & Deck in parallel for speed
       const sgToday = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-      const [profileRes, deckRes, reviewCountRes, masteryCountRes] = await Promise.all([
-        supabase.from("profiles").select("*").eq("id", user?.id).abortSignal(controller.signal).maybeSingle(),
-        supabase
-          .from("decks")
-          .select("id")
-          .eq("user_id", user?.id)
-          .eq("is_default", true)
+      // Daily counters are optional UI details. A slow count query must never
+      // block the profile/deck needed to show cards (or cause a false timeout).
+      void Promise.allSettled([
+        supabase.from("user_review_counts").select("count")
+          .eq("user_id", user.id).eq("study_date", sgToday)
+          .abortSignal(controller.signal).maybeSingle()
+          .then(({ data }) => { if (!cancelled && data) setReviewsToday(data.count); }),
+        supabase.from("user_mastery_counts").select("count")
+          .eq("user_id", user.id).eq("mastery_date", sgToday)
+          .abortSignal(controller.signal).maybeSingle()
+          .then(({ data }) => { if (!cancelled && data) setMasteredToday(data.count); }),
+      ]);
+      const [profileRes, deckRes] = await Promise.all([
+        supabase.from("profiles").select("*").eq("id", user.id)
           .abortSignal(controller.signal).maybeSingle(),
-        supabase
-          .from("user_review_counts")
-          .select("count")
-          .eq("user_id", user?.id)
-          .eq("study_date", sgToday)
-          .abortSignal(controller.signal).maybeSingle(),
-        supabase
-          .from("user_mastery_counts")
-          .select("count")
-          .eq("user_id", user?.id)
-          .eq("mastery_date", sgToday)
-          .abortSignal(controller.signal).maybeSingle(),
+        supabase.from("decks").select("id").eq("user_id", user.id)
+          .eq("is_default", true).abortSignal(controller.signal).maybeSingle(),
       ]);
       clearTimeout(timer);
       if (cancelled || controller.signal.aborted) return;
-      if (profileRes.error || deckRes.error) { setEnvironmentFailed(true); return; }
-      if (reviewCountRes.data) setReviewsToday(reviewCountRes.data.count);
-      if (masteryCountRes.data) setMasteredToday(masteryCountRes.data.count);
+      if (profileRes.error || deckRes.error) {
+        console.error("Study environment load failed:", profileRes.error ?? deckRes.error);
+        setEnvironmentFailed(true);
+        return;
+      }
 
       if (profileRes.data) {
         const p = profileRes.data;
@@ -719,6 +718,24 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     void fetchUserEnvironment().catch(err => { clearTimeout(timer); if (!cancelled) { console.error("Profile/deck load failed:", err); setEnvironmentFailed(true); } });
     return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
   }, [user?.id, environmentAttempt]);
+
+  // Retry an initial environment failure when connectivity returns or the PWA
+  // resumes. No polling or repeated requests while the page is in the foreground.
+  useEffect(() => {
+    if (!active || !environmentFailed || !user) return;
+    const retry = () => {
+      if (navigator.onLine) setEnvironmentAttempt(n => n + 1);
+    };
+    const retryWhenVisible = () => {
+      if (document.visibilityState === "visible") retry();
+    };
+    window.addEventListener("online", retry);
+    document.addEventListener("visibilitychange", retryWhenVisible);
+    return () => {
+      window.removeEventListener("online", retry);
+      document.removeEventListener("visibilitychange", retryWhenVisible);
+    };
+  }, [active, environmentFailed, user?.id]);
 
   // Card ids failed 3+ times today (Asia/Singapore calendar date) — backs the
   // "Struggling Today" trouble filter. Same table/threshold as the Cards page's
