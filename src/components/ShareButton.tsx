@@ -122,7 +122,9 @@ export default function ShareButton({
       setFile(image);
       setShareUrl(link);
       setVerifiedCaption(confirmedCaption);
-      await sharePrepared(image, link, true, confirmedCaption);
+      // Preview-enabled flows generate first. Sharing requires a second, explicit
+      // tap so the image is visible and nothing is copied/downloaded automatically.
+      if (!preview) await sharePrepared(image, link, true, confirmedCaption);
     } catch (error) {
       console.error("Share image generation failed:", error);
       flash(error instanceof Error ? error.message : "Couldn't generate image — try again");
@@ -145,7 +147,7 @@ export default function ShareButton({
         className={`w-full flex items-center justify-center gap-2 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest active:scale-95 transition-all disabled:opacity-60 ${className}`}
       >
         {generating ? <Loader2 size={14} className="animate-spin" /> : <Share2 size={14} />}
-        {generating ? "Generating image…" : "Share"}
+        {generating ? "Generating image…" : file && preview ? "Share image" : "Share"}
       </button>
       {toast && (
         <p role="status" className="mt-2 text-center text-[11px] font-bold text-rose-600">{toast}</p>
