@@ -688,6 +688,13 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         // We don't call .update() here anymore.
         setStreak(p.streak_count || 0);
         maxComboRef.current = p.max_streak || 0;
+        // Repair verified missed days using saved review events. The SQL migration
+        // may not be deployed yet; in that case keep the existing streak as-is.
+        void supabase.rpc("reconcile_study_streak").then(({ data: reconciled, error }) => {
+          if (!cancelled && !error && typeof reconciled === "number") {
+            setStreak(reconciled);
+          }
+        });
 
         // Hint Logic
         if (
@@ -989,6 +996,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // (Asia/Singapore, same as the rest of the app's daily resets) no matter who calls it.
   const updateStreak = async () => {
     if (!user) return;
+    // Reconcile confirmed intervening study days before the normal daily update.
+    // A missing migration must not block today's streak update.
+    await supabase.rpc("reconcile_study_streak");
     const { data, error } = await supabase.rpc("update_streak", { target_user_id: user.id });
     if (error) { console.error("Error updating streak:", error); return; }
     const newStreak = data as number;
