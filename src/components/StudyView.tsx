@@ -292,6 +292,23 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   const completeDeckRef = useRef(cached ? { userId: cached.userId, deckId: cached.deckId } : null);
   const [aiLoading, setAiLoading] = useState(false); // AI Syncing
   const [hasLoadedOnce, setHasLoadedOnce] = useState(hasCachedData);
+  // Auth usually resolves after the component's first render. Restore the
+  // persisted full deck then, not only the currently selected card; otherwise
+  // a cold PWA launch ignores its offline cache and waits for network requests.
+  useEffect(() => {
+    if (!user?.id) return;
+    const saved = getStudyCache(user.id);
+    if (!saved?.deckId || !saved.cards.length) return;
+    if (completeDeckRef.current?.userId === user.id &&
+        completeDeckRef.current?.deckId === saved.deckId) return;
+    completeDeckRef.current = { userId: user.id, deckId: saved.deckId };
+    setDefaultDeckId(saved.deckId);
+    setCards(saved.cards);
+    setCurrentCard(saved.currentCard ?? getNextPriorityCard(saved.cards, "jp"));
+    setHasLoadedOnce(true);
+    setDataLoading(false);
+  }, [user?.id]);
+
 
   const [language, setLanguage] = useState<"en" | "jp">("jp");
   // Review history is account-wide (Supabase), not local to this device.
@@ -644,11 +661,11 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           profileTimeout = setTimeout(() => resolve({ data: null, error: null }), 4000);
         }),
       ]).finally(() => { if (profileTimeout) clearTimeout(profileTimeout); });
-      const [profileRes, deckRes] = await Promise.all([
-        optionalProfile,
-        supabase.from("decks").select("id").eq("user_id", user.id)
-          .eq("is_default", true).abortSignal(controller.signal).maybeSingle(),
-      ]);
+      // Let the essential deck lookup run without waiting for optional profile
+      // preferences. Profile data can be processed after the deck responds.
+      const deckRes = await supabase.from("decks").select("id").eq("user_id", user.id)
+        .eq("is_default", true).abortSignal(controller.signal).maybeSingle();
+      const profileRes = await optionalProfile;
       clearTimeout(timer);
       if (cancelled || controller.signal.aborted) return;
       if (profileRes.error) console.error("Study profile load failed:", profileRes.error);
