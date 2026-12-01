@@ -133,18 +133,10 @@ export default function ShareButton({
 
   return (
     <div className="relative w-full">
-      {preview && (
+      {preview && previewUrl && (
         <div className="mb-4 mx-auto w-full max-w-[220px] aspect-[9/16] rounded-2xl overflow-hidden bg-slate-100 flex items-center justify-center">
-          {previewUrl ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img src={previewUrl} alt="Your share card" className="w-full h-full object-cover" />
-          ) : generating ? (
-            <Loader2 size={20} className="animate-spin text-slate-300" />
-          ) : (
-            <p className="px-5 text-center text-xs font-bold text-slate-400">
-              Tap Share to generate your image
-            </p>
-          )}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={previewUrl} alt="Your share card" className="w-full h-full object-cover" />
         </div>
       )}
       <button
