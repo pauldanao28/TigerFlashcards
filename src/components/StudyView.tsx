@@ -612,7 +612,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     const timer = setTimeout(() => {
       controller.abort();
       if (!cancelled) {
-        setEnvironmentError("The profile or deck request timed out. Try again.");
+        setEnvironmentError("The default deck request timed out. Please retry.");
         setEnvironmentFailed(true);
       }
     }, 25000);
@@ -633,9 +633,19 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           .abortSignal(controller.signal).maybeSingle()
           .then(({ data }) => { if (!cancelled && data) setMasteredToday(data.count); }),
       ]);
+      // Profile preferences are not required for Study: cap their wait time so a
+      // stalled profile lookup cannot hold an otherwise ready deck hostage.
+      const profileRequest = supabase.from("profiles").select("*").eq("id", user.id)
+        .abortSignal(controller.signal).maybeSingle();
+      let profileTimeout: ReturnType<typeof setTimeout> | undefined;
+      const optionalProfile = Promise.race([
+        profileRequest,
+        new Promise<{ data: null; error: null }>(resolve => {
+          profileTimeout = setTimeout(() => resolve({ data: null, error: null }), 4000);
+        }),
+      ]).finally(() => { if (profileTimeout) clearTimeout(profileTimeout); });
       const [profileRes, deckRes] = await Promise.all([
-        supabase.from("profiles").select("*").eq("id", user.id)
-          .abortSignal(controller.signal).maybeSingle(),
+        optionalProfile,
         supabase.from("decks").select("id").eq("user_id", user.id)
           .eq("is_default", true).abortSignal(controller.signal).maybeSingle(),
       ]);
@@ -724,7 +734,12 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
       }
 
-      if (!profileRes.data) setPrefsLoaded(true); // no profile row → defaults are fine
+      if (!profileRes.data) {
+        setPrefsLoaded(true);
+        // An existing default deck proves the account can study. Missing
+        // optional profile preferences must not block the deck fetch.
+        if (deckRes.data?.id) setHasOnboarded(true);
+      }
 
       if (deckRes.data) {
         setDefaultDeckId(deckRes.data.id);
