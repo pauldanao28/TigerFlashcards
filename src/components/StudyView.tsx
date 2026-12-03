@@ -2026,9 +2026,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           <AnimatePresence>
             {swipeFeedback && (
               <motion.div
-                initial={{ opacity: 0, scale: 0.5, y: 0 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 1.1, y: -16 }}
+                initial={{ opacity: 0, scale: 0.92 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.14, ease: "easeOut" }}
                 className="absolute inset-x-0 top-2 z-[100] flex justify-center pointer-events-none"
               >
                 <div
@@ -2457,21 +2458,14 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
               </div>
               <div className="flex items-center gap-2.5">
                 <div className="relative flex-1 h-1.5 bg-slate-200/50 rounded-full overflow-hidden">
-                  <motion.div
-                    initial={{ width: 0 }}
-                    animate={{ width: `${masteryPercent}%` }}
-                    className={`h-full transition-all duration-1000 ${language === "jp" ? "bg-indigo-500" : "bg-orange-500"}`}
+                  <div
+                    className={`h-full origin-left transition-transform duration-300 ease-out motion-reduce:transition-none ${language === "jp" ? "bg-indigo-500" : "bg-orange-500"}`}
+                    style={{ width: "100%", transform: `scaleX(${masteryPercent / 100})`, willChange: "transform" }}
                   />
                 </div>
-                <motion.span
-                  key={masteryPercent}
-                  initial={{ scale: 1.3 }}
-                  animate={{ scale: 1 }}
-                  transition={{ type: "spring", stiffness: 400, damping: 18 }}
-                  className="text-[9px] font-black text-slate-500 min-w-[28px] text-right tabular-nums"
-                >
+                <span className="text-[9px] font-black text-slate-500 min-w-[28px] text-right tabular-nums">
                   {masteryPercent}%
-                </motion.span>
+                </span>
               </div>
               {jlptTotal > 0 && (
                 <div className="flex items-center gap-1 mt-0.5">
@@ -2981,9 +2975,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                 <AnimatePresence>
                   {swipeFeedback && (
                     <motion.div
-                      initial={{ opacity: 0, scale: 0.5, y: 0 }}
-                      animate={{ opacity: 1, scale: 1, y: 0 }}
-                      exit={{ opacity: 0, scale: 1.1, y: -20 }}
+                      initial={{ opacity: 0, scale: 0.92 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.14, ease: "easeOut" }}
                       className="absolute inset-x-0 top-4 z-[100] flex justify-center pointer-events-none"
                     >
                       <div
