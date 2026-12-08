@@ -350,21 +350,32 @@ export default function AdminChat({ userId }: { userId: string }) {
   }, [userId]);
 
   // ── Profile update ──────────────────────────────────────────────────────────
-  const updateProfile = async (allMessages: Message[]) => {
+  const updateProfile = async (allMessages: Message[]): Promise<boolean> => {
     const from = lastAnalyzedIndexRef.current;
-    const newMessages = allMessages.slice(from).slice(-30);
-    if (newMessages.length < 2) return;
-    lastAnalyzedIndexRef.current = allMessages.length;
+    // Only new turns need re-analysis. Bound context size for faster AI requests.
+    const newMessages = allMessages.slice(from).slice(-20);
+    if (newMessages.length < 2) return false;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25000);
     try {
       const res = await authedFetch("/api/update-profile", {
         method: "POST",
-        body: JSON.stringify({ messages: newMessages, currentProfile: profile ?? {} }),
+        signal: controller.signal,
+        body: JSON.stringify({
+          messages: newMessages.map(m => ({ role: m.role, content: m.content.slice(0, 800) })),
+          currentProfile: profile ?? {},
+        }),
       });
+      if (!res.ok) throw new Error(`Profile analysis failed (HTTP ${res.status})`);
       const data = await res.json();
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid profile response");
       const { corrections, grammar_score: aiGrammarScore, ...updated } = data as SenseiProfile & { corrections?: { mistake: string; correct: string; reason: string }[]; grammar_score?: number };
+      // Do not announce "synced" until the authoritative profile row is saved.
+      const { error: saveError } = await supabase.from("sensei_profile")
+        .upsert([{ ...updated, user_id: userId }], { onConflict: "user_id" });
+      if (saveError) throw new Error(saveError.message);
       setProfile(updated as SenseiProfile);
-      supabase.from("sensei_profile").upsert([{ ...updated, user_id: userId }], { onConflict: "user_id" })
-        .then(({ error }) => { if (error) console.error("[sensei_profile upsert]", error.code, error.message, error.details); });
+      lastAnalyzedIndexRef.current = allMessages.length;
       if (typeof aiGrammarScore === "number" && aiGrammarScore > 0) {
         const newGrammarScore = rollingAvg(grammarScoreRef.current, aiGrammarScore);
         grammarScoreRef.current = newGrammarScore;
@@ -376,9 +387,9 @@ export default function AdminChat({ userId }: { userId: string }) {
           corrections.map(c => ({ user_id: userId, persona: activePersona, mistake: c.mistake, correct: c.correct, reason: c.reason }))
         ).then(({ error }) => { if (error) console.error("[grammar_corrections sync]", error.code, error.message); });
       }
-    } catch (e) {
-      console.error("Profile update failed:", e);
-      lastAnalyzedIndexRef.current = from;
+      return true;
+    } finally {
+      clearTimeout(timeout);
     }
   };
 
@@ -388,7 +399,8 @@ export default function AdminChat({ userId }: { userId: string }) {
     try {
       await updateProfile(messages);
       setProfileSynced("ok");
-    } catch {
+    } catch (error) {
+      console.error("Profile sync failed:", error);
       setProfileSynced("err");
     } finally {
       setProfileSyncing(false);
