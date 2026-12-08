@@ -20,13 +20,17 @@ export async function POST(req: Request) {
   try {
     const body = await req.json();
     const { messages } = body;
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return NextResponse.json({ error: "No conversation to analyze" }, { status: 400 });
+    }
     currentProfile = body.currentProfile ?? {};
 
     const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash-lite" });
 
-    const conversation = messages
+    // Keep AI latency and token usage bounded, even for very long chat turns.
+    const conversation = messages.slice(-20)
       .map((m: { role: string; content: string }) =>
-        `${m.role === "user" ? "Student" : "Teacher"}: ${m.content}`
+        `${m.role === "user" ? "Student" : "Teacher"}: ${String(m.content ?? "").slice(0, 800)}`
       )
       .join("\n");
 
@@ -94,6 +98,6 @@ Return ONLY valid JSON, no explanation, no markdown:
     return NextResponse.json(JSON.parse(match[0]));
   } catch (e) {
     console.error("update-profile error:", e);
-    return NextResponse.json(currentProfile);
+    return NextResponse.json({ error: "Could not analyze the conversation" }, { status: 502 });
   }
 }
