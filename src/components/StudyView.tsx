@@ -702,7 +702,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
             // We simply show whatever is in the DB.
             // We don't call .update() here anymore.
             setStreak(p.streak_count || 0);
-            maxComboRef.current = p.max_streak || 0;
+            maxComboRef.current = Math.max(maxComboRef.current, p.max_streak || 0);
             // Repair verified missed days using saved review events. The SQL migration
             // may not be deployed yet; in that case keep the existing streak as-is.
             void supabase.rpc("reconcile_study_streak").then(({ data: reconciled, error }) => {
@@ -1233,15 +1233,18 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         setTimeout(() => setComboToast(null), 3000);
       }
 
-      // 4. Update Profile Max Streak (only when current combo beats all-time best)
-      // — not awaited; nothing downstream reads the result, so it shouldn't hold up
-      // advancing to the next card either (same reasoning as the score upsert below).
+      // Only raise the all-time best. The profile fetch runs asynchronously:
+      // before it resolves maxComboRef may still be zero, so comparing against
+      // it alone can overwrite a larger best with today's first 1–2 passes.
+      // The database condition is atomic and protects against stale/out-of-order
+      // writes from other tabs or devices as well.
       if (isPass && newSessionStreak > maxComboRef.current) {
         maxComboRef.current = newSessionStreak;
         supabase
           .from("profiles")
           .update({ max_streak: newSessionStreak })
-          .eq("id", user?.id)
+          .eq("id", user.id)
+          .lt("max_streak", newSessionStreak)
           .then(({ error }) => { if (error) console.error("Error updating max streak:", error.message); });
       }
 
