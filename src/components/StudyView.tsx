@@ -636,137 +636,135 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     setEnvironmentFailed(false);
     setEnvironmentError("");
     const fetchUserEnvironment = async () => {
-      // Fetch Profile & Deck in parallel for speed
-      const sgToday = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-      // Daily counters are optional UI details. A slow count query must never
-      // block the profile/deck needed to show cards (or cause a false timeout).
-      void Promise.allSettled([
-        supabase.from("user_review_counts").select("count")
-          .eq("user_id", user.id).eq("study_date", sgToday)
-          .abortSignal(controller.signal).maybeSingle()
-          .then(({ data }) => { if (!cancelled && data) setReviewsToday(data.count); }),
-        supabase.from("user_mastery_counts").select("count")
-          .eq("user_id", user.id).eq("mastery_date", sgToday)
-          .abortSignal(controller.signal).maybeSingle()
-          .then(({ data }) => { if (!cancelled && data) setMasteredToday(data.count); }),
-      ]);
-      // Profile preferences are not required for Study: cap their wait time so a
-      // stalled profile lookup cannot hold an otherwise ready deck hostage.
-      const profileRequest = supabase.from("profiles").select("*").eq("id", user.id)
+      // Launch the essential deck query without waiting for optional metadata.
+      const deckPromise = supabase.from("decks").select("id")
+        .eq("user_id", user.id).eq("is_default", true)
         .abortSignal(controller.signal).maybeSingle();
-      let profileTimeout: ReturnType<typeof setTimeout> | undefined;
-      const optionalProfile = Promise.race([
-        profileRequest,
-        new Promise<{ data: null; error: null }>(resolve => {
-          profileTimeout = setTimeout(() => resolve({ data: null, error: null }), 4000);
-        }),
-      ]).finally(() => { if (profileTimeout) clearTimeout(profileTimeout); });
-      // Let the essential deck lookup run without waiting for optional profile
-      // preferences. Profile data can be processed after the deck responds.
-      const deckRes = await supabase.from("decks").select("id").eq("user_id", user.id)
-        .eq("is_default", true).abortSignal(controller.signal).maybeSingle();
-      const profileRes = await optionalProfile;
-      clearTimeout(timer);
-      if (cancelled || controller.signal.aborted) return;
-      if (profileRes.error) console.error("Study profile load failed:", profileRes.error);
-      if (deckRes.error) console.error("Study default deck load failed:", deckRes.error);
-      // Preferences are optional when a valid deck is available. Do not lock a
-      // returning learner out of Study simply because profile metadata failed.
-      // The default deck, unlike profile preferences, is required to fetch cards.
-      if (deckRes.error && !defaultDeckId) {
-        setEnvironmentError(`Deck lookup failed (${deckRes.error.code || "network"}). Please retry.`);
-        setEnvironmentFailed(true);
-        return;
-      }
-      if (profileRes.error && !deckRes.data && !defaultDeckId) {
-        setEnvironmentError(`Profile lookup failed (${profileRes.error.code || "network"}). Please retry.`);
-        setEnvironmentFailed(true);
-        return;
-      }
-      if (profileRes.error && (deckRes.data || defaultDeckId)) {
-        setPrefsLoaded(true);
-        setHasOnboarded(true);
-      }
 
-      if (profileRes.data) {
-        const p = profileRes.data;
-        setAutoPlayJp(p.auto_play_jp ?? true);
-        setAutoPlayEn(p.auto_play_en ?? false);
-        setSfxEnabled(p.sfx_enabled ?? true);
-        setSwipeOnly(p.swipe_only ?? false);
-        // This whole effect reruns on every Supabase auth token refresh (fires
-        // routinely, and reliably right when the app resumes from background) —
-        // without this, a toggle made around that moment could get silently
-        // reverted a moment later by this same re-fetch reading the DB before (or
-        // just as) the toggle's own write lands. Once this device has toggled it
-        // at least once, its own local choice wins over whatever the server read
-        // says; a fresh device/browser with no local record yet still picks up
-        // the server's value, same as before.
-        {
-          let localReflex: string | null = null;
-          try { localReflex = user?.id ? localStorage.getItem(reflexModeKey(user.id)) : null; } catch {}
-          setReflexMode(localReflex !== null ? localReflex === "true" : (p.reflex_mode ?? false));
-        }
-        setPrefsLoaded(true);
-        setHasOnboarded(p.has_onboarded);
-        setProfileName(p.full_name);
-        setProfileAvatar(p.avatar_url ?? null);
-        setReferralCode(p.referral_code ?? null);
-        setIsAdmin(p.is_admin ?? false);
-        setBlocklist(p.blocked_words || []);
-        if (p.vocab_score != null) vocabScoreRef.current = p.vocab_score;
-
-        // 1. Progress check — last_review_date is now always an Asia/Singapore
-        // calendar date (set by the update_streak RPC), so compare against that same
-        // timezone rather than the device's own, or this can silently mismatch too.
-        const todaySg = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-        if (p.last_review_date === todaySg) {
-          setDailyProgress(DAILY_GOAL);
-          // A server-confirmed streak isn't proof that the recap appeared on
-          // this device. If the RPC completed after a navigation, show it on
-          // the next Pass unless the local recap was actually displayed.
-          try {
-            goalFired.current = localStorage.getItem(`flashkado_goal_recap_seen_${user?.id}_${todaySg}`) === "1";
-          } catch { /* Storage may be unavailable. */ }
-          streakRequestDay.current = todaySg; // server has already recorded today's streak
-        }
-
-        // 2. SAFE STREAK DISPLAY (No Auto-Reset)
-        // We simply show whatever is in the DB.
-        // We don't call .update() here anymore.
-        setStreak(p.streak_count || 0);
-        maxComboRef.current = p.max_streak || 0;
-        // Repair verified missed days using saved review events. The SQL migration
-        // may not be deployed yet; in that case keep the existing streak as-is.
-        void supabase.rpc("reconcile_study_streak").then(({ data: reconciled, error }) => {
-          if (!cancelled && !error && typeof reconciled === "number") {
-            setStreak(reconciled);
+      // Only fetch fields Study uses. Slow profile reads should never prevent
+      // cached cards or the default deck from becoming interactive.
+      const profileController = new AbortController();
+      const profileTimer = setTimeout(() => profileController.abort(), 8000);
+      void (async () => {
+        try {
+          const profileRes = await supabase.from("profiles")
+            .select("auto_play_jp,auto_play_en,sfx_enabled,swipe_only,reflex_mode,has_onboarded,full_name,avatar_url,referral_code,is_admin,blocked_words,vocab_score,last_review_date,streak_count,max_streak")
+            .eq("id", user.id).abortSignal(profileController.signal).maybeSingle();
+          if (cancelled || profileController.signal.aborted) return;
+          if (profileRes.error) {
+            console.error("Study optional profile lookup failed:", profileRes.error);
+            return;
           }
-        });
+          if (profileRes.data) {
+            const p = profileRes.data;
+            setAutoPlayJp(p.auto_play_jp ?? true);
+            setAutoPlayEn(p.auto_play_en ?? false);
+            setSfxEnabled(p.sfx_enabled ?? true);
+            setSwipeOnly(p.swipe_only ?? false);
+            // This whole effect reruns on every Supabase auth token refresh (fires
+            // routinely, and reliably right when the app resumes from background) —
+            // without this, a toggle made around that moment could get silently
+            // reverted a moment later by this same re-fetch reading the DB before (or
+            // just as) the toggle's own write lands. Once this device has toggled it
+            // at least once, its own local choice wins over whatever the server read
+            // says; a fresh device/browser with no local record yet still picks up
+            // the server's value, same as before.
+            {
+              let localReflex: string | null = null;
+              try { localReflex = user?.id ? localStorage.getItem(reflexModeKey(user.id)) : null; } catch {}
+              setReflexMode(localReflex !== null ? localReflex === "true" : (p.reflex_mode ?? false));
+            }
+            setPrefsLoaded(true);
+            setHasOnboarded(p.has_onboarded);
+            setProfileName(p.full_name);
+            setProfileAvatar(p.avatar_url ?? null);
+            setReferralCode(p.referral_code ?? null);
+            setIsAdmin(p.is_admin ?? false);
+            setBlocklist(p.blocked_words || []);
+            if (p.vocab_score != null) vocabScoreRef.current = p.vocab_score;
+    
+            // 1. Progress check — last_review_date is now always an Asia/Singapore
+            // calendar date (set by the update_streak RPC), so compare against that same
+            // timezone rather than the device's own, or this can silently mismatch too.
+            const todaySg = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
+            if (p.last_review_date === todaySg) {
+              setDailyProgress(DAILY_GOAL);
+              // A server-confirmed streak isn't proof that the recap appeared on
+              // this device. If the RPC completed after a navigation, show it on
+              // the next Pass unless the local recap was actually displayed.
+              try {
+                goalFired.current = localStorage.getItem(`flashkado_goal_recap_seen_${user?.id}_${todaySg}`) === "1";
+              } catch { /* Storage may be unavailable. */ }
+              streakRequestDay.current = todaySg; // server has already recorded today's streak
+            }
+    
+            // 2. SAFE STREAK DISPLAY (No Auto-Reset)
+            // We simply show whatever is in the DB.
+            // We don't call .update() here anymore.
+            setStreak(p.streak_count || 0);
+            maxComboRef.current = p.max_streak || 0;
+            // Repair verified missed days using saved review events. The SQL migration
+            // may not be deployed yet; in that case keep the existing streak as-is.
+            void supabase.rpc("reconcile_study_streak").then(({ data: reconciled, error }) => {
+              if (!cancelled && !error && typeof reconciled === "number") {
+                setStreak(reconciled);
+              }
+            });
+    
+            // Hint Logic
+            let firstTimerHint = false;
+            try { firstTimerHint = localStorage.getItem("show_first_timer_hint") === "true"; } catch {}
+            if (!p.has_onboarded || firstTimerHint) setShowHints(true);
+    
+          }
+    
+    
+        } catch (error) {
+          if (!cancelled && !profileController.signal.aborted) console.error("Study optional profile read failed:", error);
+        } finally {
+          clearTimeout(profileTimer);
+          if (!cancelled) setPrefsLoaded(true);
+        }
+      })();
 
-        // Hint Logic
-        let firstTimerHint = false;
-        try { firstTimerHint = localStorage.getItem("show_first_timer_hint") === "true"; } catch {}
-        if (!p.has_onboarded || firstTimerHint) setShowHints(true);
-
+      try {
+        const deckRes = await deckPromise;
+        if (cancelled || controller.signal.aborted) return;
+        if (deckRes.error) {
+          console.error("Study default deck lookup failed:", deckRes.error);
+          if (!defaultDeckId) {
+            setEnvironmentError(`Deck lookup failed (${deckRes.error.code || "network"}). Please retry.`);
+            setEnvironmentFailed(true);
+          }
+          return;
+        }
+        if (deckRes.data?.id) {
+          setDefaultDeckId(deckRes.data.id);
+          setHasOnboarded(prev => prev === null ? true : prev);
+          setEnvironmentFailed(false);
+        } else if (!defaultDeckId) {
+          setEnvironmentError("No default deck was found for this account.");
+          setEnvironmentFailed(true);
+        }
+      } finally {
+        clearTimeout(timer);
       }
 
-      if (!profileRes.data) {
-        setPrefsLoaded(true);
-        // An existing default deck proves the account can study. Missing
-        // optional profile preferences must not block the deck fetch.
-        if (deckRes.data?.id) setHasOnboarded(true);
-      }
-
-      if (deckRes.data) {
-        setDefaultDeckId(deckRes.data.id);
-      } else if (!deckRes.error) {
-        // A successful lookup found no deck. Do not discard an offline cached
-        // deck if the server response has temporarily become inconsistent.
-        if (!defaultDeckId) setDefaultDeckId(null);
+      // Daily counters are display-only: fetch after the essential deck resolves.
+      if (!cancelled && !controller.signal.aborted) {
+        const sgToday = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
+        void Promise.allSettled([
+          supabase.from("user_review_counts").select("count")
+            .eq("user_id", user.id).eq("study_date", sgToday)
+            .abortSignal(controller.signal).maybeSingle()
+            .then(({ data }) => { if (!cancelled && data) setReviewsToday(data.count); }),
+          supabase.from("user_mastery_counts").select("count")
+            .eq("user_id", user.id).eq("mastery_date", sgToday)
+            .abortSignal(controller.signal).maybeSingle()
+            .then(({ data }) => { if (!cancelled && data) setMasteredToday(data.count); }),
+        ]);
       }
     };
-
     void fetchUserEnvironment().catch(err => {
       clearTimeout(timer);
       if (!cancelled && !controller.signal.aborted) {
@@ -3071,7 +3069,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
         {/* --- 4. BOTTOM BUTTONS (LOWERED) --- */}
         {/* Wrapper always renders when there's a card so the card anchor above never shifts. */}
-        {!dataLoading && prefsLoaded && cards.length > 0 && currentCard && (() => {
+        {!dataLoading && cards.length > 0 && currentCard && (() => {
           const isNewCard = (currentCard.scores?.jp_to_en?.total ?? 0) === 0 && (currentCard.scores?.en_to_jp?.total ?? 0) === 0;
           const showButtons = !swipeOnly || isNewCard;
           return (
