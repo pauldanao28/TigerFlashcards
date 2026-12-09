@@ -907,6 +907,11 @@ function StatsContent() {
       if (column === "swipe_only") setSwipeOnly(value);
       if (column === "stats_visible_to_friends") setStatsVisible(value);
       if (column === "daily_quests_enabled") setDailyQuestsEnabled(value);
+      if (user?.id && ["auto_play_jp", "auto_play_en", "sfx_enabled", "swipe_only"].includes(column)) {
+        window.dispatchEvent(new CustomEvent("flashkado:study-preference", {
+          detail: { userId: user.id, column, value },
+        }));
+      }
     } else {
       console.error("Error updating setting:", error.message);
     }
