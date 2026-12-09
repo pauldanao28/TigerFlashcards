@@ -620,6 +620,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   const [environmentFailed, setEnvironmentFailed] = useState(false);
   const [environmentError, setEnvironmentError] = useState("");
   const [environmentAttempt, setEnvironmentAttempt] = useState(0);
+  // A late startup profile response must not overwrite preferences refreshed
+  // after entering Study or changed from the Cards tab.
+  const prefsVersionRef = useRef(0);
   // --- 3. Profile & Deck Fetching (The "Waterfall" Start) ---
   useEffect(() => {
     if (!user) return;
@@ -644,6 +647,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       // Only fetch fields Study uses. Slow profile reads should never prevent
       // cached cards or the default deck from becoming interactive.
       const profileController = new AbortController();
+      const prefsVersionAtStart = prefsVersionRef.current;
       const profileTimer = setTimeout(() => profileController.abort(), 8000);
       void (async () => {
         try {
@@ -657,10 +661,12 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           }
           if (profileRes.data) {
             const p = profileRes.data;
-            setAutoPlayJp(p.auto_play_jp ?? true);
-            setAutoPlayEn(p.auto_play_en ?? false);
-            setSfxEnabled(p.sfx_enabled ?? true);
-            setSwipeOnly(p.swipe_only ?? false);
+            if (prefsVersionAtStart === prefsVersionRef.current) {
+              setAutoPlayJp(p.auto_play_jp ?? true);
+              setAutoPlayEn(p.auto_play_en ?? false);
+              setSfxEnabled(p.sfx_enabled ?? true);
+              setSwipeOnly(p.swipe_only ?? false);
+            }
             // This whole effect reruns on every Supabase auth token refresh (fires
             // routinely, and reliably right when the app resumes from background) —
             // without this, a toggle made around that moment could get silently
@@ -775,6 +781,46 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     });
     return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
   }, [user?.id, environmentAttempt]);
+
+  // Refresh only the four Study preferences when this tab becomes active.
+  // The initial profile request may have timed out, and in-app navigation can
+  // keep Study mounted; neither should leave old audio/swipe settings in place.
+  useEffect(() => {
+    if (!user?.id) return;
+    let cancelled = false;
+    const apply = (column: string, value: boolean) => {
+      if (column === "auto_play_jp") setAutoPlayJp(value);
+      if (column === "auto_play_en") setAutoPlayEn(value);
+      if (column === "sfx_enabled") setSfxEnabled(value);
+      if (column === "swipe_only") setSwipeOnly(value);
+    };
+    const onChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ userId: string; column: string; value: boolean }>).detail;
+      if (!detail || detail.userId !== user.id) return;
+      ++prefsVersionRef.current;
+      apply(detail.column, detail.value);
+      setPrefsLoaded(true);
+    };
+    window.addEventListener("flashkado:study-preference", onChanged);
+    if (active) {
+      const version = ++prefsVersionRef.current;
+      void supabase.from("profiles")
+        .select("auto_play_jp,auto_play_en,sfx_enabled,swipe_only")
+        .eq("id", user.id).maybeSingle()
+        .then(({ data, error }) => {
+          if (cancelled || version !== prefsVersionRef.current || error || !data) return;
+          apply("auto_play_jp", data.auto_play_jp ?? true);
+          apply("auto_play_en", data.auto_play_en ?? false);
+          apply("sfx_enabled", data.sfx_enabled ?? true);
+          apply("swipe_only", data.swipe_only ?? false);
+          setPrefsLoaded(true);
+        });
+    }
+    return () => {
+      cancelled = true;
+      window.removeEventListener("flashkado:study-preference", onChanged);
+    };
+  }, [active, user?.id]);
 
   // Retry an initial environment failure when connectivity returns or the PWA
   // resumes. No polling or repeated requests while the page is in the foreground.
@@ -1466,6 +1512,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     if (column === "auto_play_en") setAutoPlayEn(value);
     if (column === "sfx_enabled") setSfxEnabled(value);
     if (column === "swipe_only") setSwipeOnly(value);
+    window.dispatchEvent(new CustomEvent("flashkado:study-preference", {
+      detail: { userId: user.id, column, value },
+    }));
   };
 
   // Marks when the current card became "live" for timing purposes — no deadline, just
