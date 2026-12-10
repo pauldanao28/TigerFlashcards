@@ -825,12 +825,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     };
   }, [active, user?.id]);
 
-  // Refresh only the four Study preferences when this tab becomes active.
-  // The initial profile request may have timed out, and in-app navigation can
-  // keep Study mounted; neither should leave old audio/swipe settings in place.
+  // Apply saved Study preferences immediately when Cards changes them.
+  // The full profile is refreshed by the independent effect above.
   useEffect(() => {
     if (!user?.id) return;
-    let cancelled = false;
     const apply = (column: string, value: boolean) => {
       if (column === "auto_play_jp") setAutoPlayJp(value);
       if (column === "auto_play_en") setAutoPlayEn(value);
@@ -848,7 +846,6 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     // The independent full-profile loader above now refreshes all fields.
     // Keep this listener solely for immediate in-app preference changes.
     return () => {
-      cancelled = true;
       window.removeEventListener("flashkado:study-preference", onChanged);
     };
   }, [active, user?.id]);
