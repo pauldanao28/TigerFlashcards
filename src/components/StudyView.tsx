@@ -624,6 +624,28 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // after entering Study or changed from the Cards tab.
   const prefsVersionRef = useRef(0);
   const [profileRefreshAttempt, setProfileRefreshAttempt] = useState(0);
+  // Fast path: display last confirmed preferences while the server revalidates.
+  // Keyed by account so a sign-in change cannot reuse another user's profile.
+  useEffect(() => {
+    if (!user?.id || !active) return;
+    try {
+      const raw = localStorage.getItem(`flashkado_study_profile_v1_${user.id}`);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as {
+        auto_play_jp?: boolean; auto_play_en?: boolean; sfx_enabled?: boolean;
+        swipe_only?: boolean; has_onboarded?: boolean; full_name?: string | null;
+        avatar_url?: string | null;
+      };
+      if (typeof saved.auto_play_jp === "boolean") setAutoPlayJp(saved.auto_play_jp);
+      if (typeof saved.auto_play_en === "boolean") setAutoPlayEn(saved.auto_play_en);
+      if (typeof saved.sfx_enabled === "boolean") setSfxEnabled(saved.sfx_enabled);
+      if (typeof saved.swipe_only === "boolean") setSwipeOnly(saved.swipe_only);
+      if (typeof saved.has_onboarded === "boolean") setHasOnboarded(saved.has_onboarded);
+      if (saved.full_name !== undefined) setProfileName(saved.full_name ?? null);
+      if (saved.avatar_url !== undefined) setProfileAvatar(saved.avatar_url ?? null);
+      setPrefsLoaded(true);
+    } catch { /* browser storage may be unavailable */ }
+  }, [active, user?.id]);
   const profileRetryCountRef = useRef(0);
   const lastProfileRefreshRef = useRef(0);
 
@@ -721,6 +743,17 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           throw new Error(profileController.signal.aborted ? "Profile request timed out" : "Profile unavailable");
         }
         profileRetryCountRef.current = 0;
+        // Store only small non-sensitive display preferences; never cache the
+        // streak or score counters because they must remain server-authoritative.
+        try {
+          const p = profileRes.data;
+          localStorage.setItem(`flashkado_study_profile_v1_${user.id}`, JSON.stringify({
+            auto_play_jp: p.auto_play_jp, auto_play_en: p.auto_play_en,
+            sfx_enabled: p.sfx_enabled, swipe_only: p.swipe_only,
+            has_onboarded: p.has_onboarded,
+            full_name: p.full_name, avatar_url: p.avatar_url,
+          }));
+        } catch { /* keep network result even when storage is full */ }
           if (profileRes.data) {
             const p = profileRes.data;
             if (prefsVersionAtStart === prefsVersionRef.current) {
