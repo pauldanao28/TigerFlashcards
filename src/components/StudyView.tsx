@@ -623,6 +623,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // A late startup profile response must not overwrite preferences refreshed
   // after entering Study or changed from the Cards tab.
   const prefsVersionRef = useRef(0);
+  const [profileRefreshAttempt, setProfileRefreshAttempt] = useState(0);
+  const profileRetryCountRef = useRef(0);
+  const lastProfileRefreshRef = useRef(0);
+
   // --- 3. Profile & Deck Fetching (The "Waterfall" Start) ---
   useEffect(() => {
     if (!user) return;
@@ -643,95 +647,6 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       const deckPromise = supabase.from("decks").select("id")
         .eq("user_id", user.id).eq("is_default", true)
         .abortSignal(controller.signal).maybeSingle();
-
-      // Only fetch fields Study uses. Slow profile reads should never prevent
-      // cached cards or the default deck from becoming interactive.
-      const profileController = new AbortController();
-      const prefsVersionAtStart = prefsVersionRef.current;
-      const profileTimer = setTimeout(() => profileController.abort(), 8000);
-      void (async () => {
-        try {
-          const profileRes = await supabase.from("profiles")
-            .select("auto_play_jp,auto_play_en,sfx_enabled,swipe_only,reflex_mode,has_onboarded,full_name,avatar_url,referral_code,is_admin,blocked_words,vocab_score,last_review_date,streak_count,max_streak")
-            .eq("id", user.id).abortSignal(profileController.signal).maybeSingle();
-          if (cancelled || profileController.signal.aborted) return;
-          if (profileRes.error) {
-            console.error("Study optional profile lookup failed:", profileRes.error);
-            return;
-          }
-          if (profileRes.data) {
-            const p = profileRes.data;
-            if (prefsVersionAtStart === prefsVersionRef.current) {
-              setAutoPlayJp(p.auto_play_jp ?? true);
-              setAutoPlayEn(p.auto_play_en ?? false);
-              setSfxEnabled(p.sfx_enabled ?? true);
-              setSwipeOnly(p.swipe_only ?? false);
-            }
-            // This whole effect reruns on every Supabase auth token refresh (fires
-            // routinely, and reliably right when the app resumes from background) —
-            // without this, a toggle made around that moment could get silently
-            // reverted a moment later by this same re-fetch reading the DB before (or
-            // just as) the toggle's own write lands. Once this device has toggled it
-            // at least once, its own local choice wins over whatever the server read
-            // says; a fresh device/browser with no local record yet still picks up
-            // the server's value, same as before.
-            {
-              let localReflex: string | null = null;
-              try { localReflex = user?.id ? localStorage.getItem(reflexModeKey(user.id)) : null; } catch {}
-              setReflexMode(localReflex !== null ? localReflex === "true" : (p.reflex_mode ?? false));
-            }
-            setPrefsLoaded(true);
-            setHasOnboarded(p.has_onboarded);
-            setProfileName(p.full_name);
-            setProfileAvatar(p.avatar_url ?? null);
-            setReferralCode(p.referral_code ?? null);
-            setIsAdmin(p.is_admin ?? false);
-            setBlocklist(p.blocked_words || []);
-            if (p.vocab_score != null) vocabScoreRef.current = p.vocab_score;
-    
-            // 1. Progress check — last_review_date is now always an Asia/Singapore
-            // calendar date (set by the update_streak RPC), so compare against that same
-            // timezone rather than the device's own, or this can silently mismatch too.
-            const todaySg = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-            if (p.last_review_date === todaySg) {
-              setDailyProgress(DAILY_GOAL);
-              // A server-confirmed streak isn't proof that the recap appeared on
-              // this device. If the RPC completed after a navigation, show it on
-              // the next Pass unless the local recap was actually displayed.
-              try {
-                goalFired.current = localStorage.getItem(`flashkado_goal_recap_seen_${user?.id}_${todaySg}`) === "1";
-              } catch { /* Storage may be unavailable. */ }
-              streakRequestDay.current = todaySg; // server has already recorded today's streak
-            }
-    
-            // 2. SAFE STREAK DISPLAY (No Auto-Reset)
-            // We simply show whatever is in the DB.
-            // We don't call .update() here anymore.
-            setStreak(p.streak_count || 0);
-            maxComboRef.current = Math.max(maxComboRef.current, p.max_streak || 0);
-            // Repair verified missed days using saved review events. The SQL migration
-            // may not be deployed yet; in that case keep the existing streak as-is.
-            void supabase.rpc("reconcile_study_streak").then(({ data: reconciled, error }) => {
-              if (!cancelled && !error && typeof reconciled === "number") {
-                setStreak(reconciled);
-              }
-            });
-    
-            // Hint Logic
-            let firstTimerHint = false;
-            try { firstTimerHint = localStorage.getItem("show_first_timer_hint") === "true"; } catch {}
-            if (!p.has_onboarded || firstTimerHint) setShowHints(true);
-    
-          }
-    
-    
-        } catch (error) {
-          if (!cancelled && !profileController.signal.aborted) console.error("Study optional profile read failed:", error);
-        } finally {
-          clearTimeout(profileTimer);
-          if (!cancelled) setPrefsLoaded(true);
-        }
-      })();
 
       try {
         const deckRes = await deckPromise;
@@ -782,6 +697,134 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
   }, [user?.id, environmentAttempt]);
 
+  // Full Study profile loads independently of the deck. It retries on
+  // transient failure and refreshes when Study regains focus or connectivity.
+  // A timeout must never block previously downloaded cards or grading.
+  useEffect(() => {
+    if (!active || !user?.id) return;
+    let cancelled = false;
+    const profileController = new AbortController();
+    const prefsVersionAtStart = prefsVersionRef.current;
+    const profileTimer = setTimeout(() => profileController.abort(), 8000);
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const loadProfile = async () => {
+      try {
+        const profileRes = await supabase.from("profiles")
+          .select("auto_play_jp,auto_play_en,sfx_enabled,swipe_only,reflex_mode,has_onboarded,full_name,avatar_url,referral_code,is_admin,blocked_words,vocab_score,last_review_date,streak_count,max_streak")
+          .eq("id", user.id).abortSignal(profileController.signal).maybeSingle();
+        if (cancelled) return;
+        if (profileController.signal.aborted || profileRes.error || !profileRes.data) {
+          if (profileRes.error && !profileController.signal.aborted) {
+            console.error("Study profile refresh failed:", profileRes.error);
+          }
+          throw new Error(profileController.signal.aborted ? "Profile request timed out" : "Profile unavailable");
+        }
+        profileRetryCountRef.current = 0;
+          if (profileRes.data) {
+            const p = profileRes.data;
+            if (prefsVersionAtStart === prefsVersionRef.current) {
+              setAutoPlayJp(p.auto_play_jp ?? true);
+              setAutoPlayEn(p.auto_play_en ?? false);
+              setSfxEnabled(p.sfx_enabled ?? true);
+              setSwipeOnly(p.swipe_only ?? false);
+            }
+            // Preserve this device's explicit Reflex Mode preference.
+            {
+              let localReflex: string | null = null;
+              try { localReflex = user?.id ? localStorage.getItem(reflexModeKey(user.id)) : null; } catch {}
+              setReflexMode(localReflex !== null ? localReflex === "true" : (p.reflex_mode ?? false));
+            }
+            setPrefsLoaded(true);
+            setHasOnboarded(p.has_onboarded);
+            setProfileName(p.full_name);
+            setProfileAvatar(p.avatar_url ?? null);
+            setReferralCode(p.referral_code ?? null);
+            setIsAdmin(p.is_admin ?? false);
+            setBlocklist(p.blocked_words || []);
+            if (p.vocab_score != null) vocabScoreRef.current = p.vocab_score;
+    
+            // 1. Progress check — last_review_date is now always an Asia/Singapore
+            // calendar date (set by the update_streak RPC), so compare against that same
+            // timezone rather than the device's own, or this can silently mismatch too.
+            const todaySg = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
+            if (p.last_review_date === todaySg) {
+              setDailyProgress(DAILY_GOAL);
+              // A server-confirmed streak isn't proof that the recap appeared on
+              // this device. If the RPC completed after a navigation, show it on
+              // the next Pass unless the local recap was actually displayed.
+              try {
+                goalFired.current = localStorage.getItem(`flashkado_goal_recap_seen_${user?.id}_${todaySg}`) === "1";
+              } catch { /* Storage may be unavailable. */ }
+              streakRequestDay.current = todaySg; // server has already recorded today's streak
+            }
+    
+            // 2. SAFE STREAK DISPLAY (No Auto-Reset)
+            // We simply show whatever is in the DB.
+            // We don't call .update() here anymore.
+            setStreak(p.streak_count || 0);
+            maxComboRef.current = Math.max(maxComboRef.current, p.max_streak || 0);
+            // Repair verified missed days using saved review events. The SQL migration
+            // may not be deployed yet; in that case keep the existing streak as-is.
+            void supabase.rpc("reconcile_study_streak").then(({ data: reconciled, error }) => {
+              if (!cancelled && !error && typeof reconciled === "number") {
+                setStreak(reconciled);
+              }
+            });
+    
+            // Hint Logic
+            let firstTimerHint = false;
+            try { firstTimerHint = localStorage.getItem("show_first_timer_hint") === "true"; } catch {}
+            if (!p.has_onboarded || firstTimerHint) setShowHints(true);
+    
+          }
+    
+    
+      } catch (error) {
+        if (cancelled) return;
+        console.warn("Study profile will retry:", error);
+        if (profileRetryCountRef.current < 2 && navigator.onLine) {
+          profileRetryCountRef.current += 1;
+          retryTimer = setTimeout(() => {
+            if (!cancelled) setProfileRefreshAttempt(n => n + 1);
+          }, 1200 * profileRetryCountRef.current);
+        }
+      } finally {
+        clearTimeout(profileTimer);
+        if (!cancelled) setPrefsLoaded(true);
+      }
+    };
+    void loadProfile();
+    return () => {
+      cancelled = true;
+      clearTimeout(profileTimer);
+      if (retryTimer) clearTimeout(retryTimer);
+      profileController.abort();
+    };
+  }, [active, user?.id, profileRefreshAttempt]);
+
+  // If profile data was lost or another tab/device saved newer settings,
+  // refresh on returning to Study, focusing this window, or reconnecting.
+  useEffect(() => {
+    if (!active || !user?.id) return;
+    const refresh = () => {
+      if (!navigator.onLine || document.visibilityState !== "visible") return;
+      if (Date.now() - lastProfileRefreshRef.current < 1500) return;
+      lastProfileRefreshRef.current = Date.now();
+      profileRetryCountRef.current = 0;
+      setProfileRefreshAttempt(n => n + 1);
+    };
+    const onVisible = () => { if (document.visibilityState === "visible") refresh(); };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("online", refresh);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("online", refresh);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [active, user?.id]);
+
   // Refresh only the four Study preferences when this tab becomes active.
   // The initial profile request may have timed out, and in-app navigation can
   // keep Study mounted; neither should leave old audio/swipe settings in place.
@@ -802,20 +845,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       setPrefsLoaded(true);
     };
     window.addEventListener("flashkado:study-preference", onChanged);
-    if (active) {
-      const version = ++prefsVersionRef.current;
-      void supabase.from("profiles")
-        .select("auto_play_jp,auto_play_en,sfx_enabled,swipe_only")
-        .eq("id", user.id).maybeSingle()
-        .then(({ data, error }) => {
-          if (cancelled || version !== prefsVersionRef.current || error || !data) return;
-          apply("auto_play_jp", data.auto_play_jp ?? true);
-          apply("auto_play_en", data.auto_play_en ?? false);
-          apply("sfx_enabled", data.sfx_enabled ?? true);
-          apply("swipe_only", data.swipe_only ?? false);
-          setPrefsLoaded(true);
-        });
-    }
+    // The independent full-profile loader above now refreshes all fields.
+    // Keep this listener solely for immediate in-app preference changes.
     return () => {
       cancelled = true;
       window.removeEventListener("flashkado:study-preference", onChanged);
