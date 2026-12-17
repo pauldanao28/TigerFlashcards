@@ -88,16 +88,9 @@ export function flushReviewQueue(userId: string): Promise<{ flushed: number; rem
         break;
       }
     }
-    if (flushed > 0) {
-      // Sync may include yesterday's offline grades; rebuild consecutive history
-      // using their original timestamps, without awarding an unqualified day.
-      try {
-        const { error } = await supabase.rpc("reconcile_study_streak");
-        if (error) console.warn("Streak reconciliation deferred:", error.message);
-      } catch (error) {
-        console.warn("Streak reconciliation will retry on next sync:", error);
-      }
-    }
+    // Do not reconcile after EVERY graded card. Reconciliation takes a profile
+    // row lock and can delay the ten-Pass award behind a queue of RPCs.
+    // The goal-award path and manual Home sync explicitly reconcile after upload.
     return { flushed, remaining: readReviewQueue(userId).length };
   })();
   running.set(userId, task);
