@@ -275,6 +275,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // immediately instead of only after the first failed request.
   const [isOnline, setIsOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const reviewStorageWarningShownRef = useRef(false);
   // Brief "✓ Synced" nudge after a flush actually clears something out of the
   // queue — replaces a persistent "Syncing…" pill, which stuck around distractingly
   // long on a slow connection for something the user never needs to act on.
@@ -1330,7 +1331,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       // any network request, then send with an event UUID and original timestamp.
       // Failed writes survive PWA restarts and are retried on reconnect/focus.
       const reviewSaved = enqueueReview(user.id, currentCard.id, mode, isPass);
-      if (!reviewSaved) console.error("Review not stored locally; browser storage unavailable");
+      if (!reviewSaved && !reviewStorageWarningShownRef.current) {
+        reviewStorageWarningShownRef.current = true;
+        showAlert("Review history could not be saved to device storage. Free some browser storage and keep this tab open; streak syncing may be incomplete.", { title: "Study sync warning" });
+      }
       void flushReviewQueue(user.id).then(({ remaining }) => {
         setPendingSyncCount(readScoreQueue(user.id).length + remaining);
         if (remaining === 0) void refreshReturnRetention();
