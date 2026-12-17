@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { motion, AnimatePresence, useAnimationControls } from "framer-motion";
 import { useAuth } from "@/context/AuthContext";
 import { supabase } from "@/lib/supabase";
+import { flushReviewQueue } from "@/lib/offlineReviewQueue";
 import Link from "next/link";
 import { jlptLevel, JLPT_VOCAB_INCREMENT } from "@/lib/scoring";
 import { FILTERABLE_PARTS_OF_SPEECH } from "@/lib/textNormalize";
@@ -517,6 +518,17 @@ export default function Dashboard() {
     setStreakSyncing(true);
     setStreakSyncResult(null);
     try {
+      // Sync locally queued review events before checking which days qualify.
+      // A user may have left Study while grades were still being uploaded.
+      await flushReviewQueue(user.id);
+      const pendingReviews = await flushReviewQueue(user.id);
+      if (pendingReviews.remaining > 0) {
+        setStreakSyncResult({
+          message: `${pendingReviews.remaining} review${pendingReviews.remaining === 1 ? "" : "s"} still waiting to sync. Reconnect and try again.`,
+          failed: true,
+        });
+        return;
+      }
       const { data: reconciled, error } = await supabase
         .rpc("reconcile_study_streak")
         .abortSignal(AbortSignal.timeout(12000));
