@@ -3381,6 +3381,31 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                 </p>
               </div>
 
+              {streakSyncFailed && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (streakSyncing) return;
+                    setStreakSyncing(true);
+                    setStreakSyncFailed(false);
+                    void updateStreak().then(newStreak => {
+                      if (newStreak == null) {
+                        setStreakSyncFailed(true);
+                        return;
+                      }
+                      setGoalStreak(newStreak);
+                      streakRequestDay.current = singaporeDay();
+                    }).catch(error => {
+                      console.error("Streak retry failed:", error);
+                      setStreakSyncFailed(true);
+                    }).finally(() => setStreakSyncing(false));
+                  }}
+                  className="text-xs font-black text-orange-600 underline underline-offset-4"
+                >
+                  Retry streak sync
+                </button>
+              )}
+
               <div className="w-full grid grid-cols-3 gap-3">
                 <div className="bg-slate-50 rounded-2xl p-3 text-center">
                   <p className="text-2xl font-black text-indigo-600 tabular-nums">{recapAnimCards}</p>
