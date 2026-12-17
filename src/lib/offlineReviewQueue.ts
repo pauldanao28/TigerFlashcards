@@ -91,12 +91,17 @@ export function flushReviewQueue(userId: string): Promise<{ flushed: number; rem
     if (flushed > 0) {
       // Sync may include yesterday's offline grades; rebuild consecutive history
       // using their original timestamps, without awarding an unqualified day.
-      const { error } = await supabase.rpc("reconcile_study_streak");
-      if (error) console.warn("Streak reconciliation deferred:", error.message);
+      try {
+        const { error } = await supabase.rpc("reconcile_study_streak");
+        if (error) console.warn("Streak reconciliation deferred:", error.message);
+      } catch (error) {
+        console.warn("Streak reconciliation will retry on next sync:", error);
+      }
     }
     return { flushed, remaining: readReviewQueue(userId).length };
   })();
   running.set(userId, task);
-  void task.finally(() => { if (running.get(userId) === task) running.delete(userId); });
+  const clear = () => { if (running.get(userId) === task) running.delete(userId); };
+  void task.then(clear, clear);
   return task;
 }
