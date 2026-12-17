@@ -16,7 +16,7 @@ import { claimCelebration, JLPT_BADGE_LEVELS, type ExtraCelebration } from "@/li
 import NotificationBell from "@/components/NotificationBell";
 import ShareButton from "@/components/ShareButton";
 import { SKILL_TILE, type SkillKey } from "@/lib/skillTheme";
-import { Share2, ChevronRight, Trophy, TrendingUp, BookOpen, Headphones, PenTool, Layers, BarChart3, X } from "lucide-react";
+import { Share2, RefreshCw, ChevronRight, Trophy, TrendingUp, BookOpen, Headphones, PenTool, Layers, BarChart3, X } from "lucide-react";
 import { useFriendsContext } from "@/context/FriendsContext";
 import { pickDailyQuests, questProgress, type QuestProgressSource } from "@/lib/dailyQuests";
 import { BADGES } from "@/lib/badges";
@@ -331,6 +331,8 @@ export default function Dashboard() {
   const [doneTodayQuizzes, setDoneTodayQuizzes] = useState({ reading: false, listening: false, grammar: false });
   const [isSocialOpen, setIsSocialOpen] = useState(false);
   const [isStreakShareOpen, setIsStreakShareOpen] = useState(false);
+  const [streakSyncing, setStreakSyncing] = useState(false);
+  const [streakSyncResult, setStreakSyncResult] = useState<{ message: string; failed: boolean } | null>(null);
   const [isReviewsShareOpen, setIsReviewsShareOpen] = useState(false);
   const [badgeQueue, setBadgeQueue] = useState<string[]>([]);
   const [achievementQueue, setAchievementQueue] = useState<ExtraCelebration[]>([]);
@@ -501,6 +503,42 @@ export default function Dashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id, loadAttempt, active]);
 
+  // Reconcile only recorded qualifying study days. Never call update_streak
+  // from a manual sync: that would award today before the daily goal is met.
+  const syncStreak = async () => {
+    if (!user?.id || streakSyncing) return;
+    setStreakSyncing(true);
+    setStreakSyncResult(null);
+    try {
+      const { data: reconciled, error } = await supabase
+        .rpc("reconcile_study_streak")
+        .abortSignal(AbortSignal.timeout(12000));
+      if (error) throw error;
+      if (typeof reconciled !== "number" || !Number.isFinite(reconciled) || reconciled < 0) {
+        throw new Error("Invalid streak response");
+      }
+      const previous = data?.streak ?? 0;
+      setData(current => {
+        if (!current) return current;
+        const updated = { ...current, streak: reconciled };
+        _dashboardCache.set(user.id, updated);
+        saveDashboardCache(user.id, updated);
+        return updated;
+      });
+      setStreakSyncResult({
+        message: reconciled > previous
+          ? `Recovered ${reconciled - previous} day${reconciled - previous === 1 ? "" : "s"}! Now ${reconciled}-day streak.`
+          : `Streak verified: ${reconciled} day${reconciled === 1 ? "" : "s"}. No missing days recovered.`,
+        failed: false,
+      });
+    } catch (error) {
+      console.error("Manual streak reconciliation failed:", error);
+      setStreakSyncResult({ message: "Could not sync streak. Please try again.", failed: true });
+    } finally {
+      setStreakSyncing(false);
+    }
+  };
+
   // Hydrate once auth resolves on a cold launch; do not block on the RPC.
   useEffect(() => {
     if (!user?.id) return;
@@ -574,18 +612,31 @@ export default function Dashboard() {
             </button>
           </div>
         </div>
-        <div className="flex items-center gap-3 mt-2">
-          {streak > 0 && (
+        <div className="flex flex-wrap items-center gap-2 mt-2">
+          <div className="inline-flex items-center gap-1">
+            {streak > 0 && (
+              <button
+                type="button"
+                onClick={() => setIsStreakShareOpen(true)}
+                aria-label="Share your streak"
+                className="inline-flex items-center gap-1.5 bg-orange-50 border border-orange-100 px-3 py-1 rounded-full active:scale-95 transition-all"
+              >
+                <span>🔥</span>
+                <span className="text-[10px] font-black text-orange-600">{streak} day streak</span>
+                <Share2 size={10} className="text-orange-400" />
+              </button>
+            )}
             <button
-              onClick={() => setIsStreakShareOpen(true)}
-              aria-label="Share your streak"
-              className="inline-flex items-center gap-1.5 bg-orange-50 border border-orange-100 px-3 py-1 rounded-full active:scale-95 transition-all"
+              type="button"
+              onClick={() => void syncStreak()}
+              disabled={streakSyncing}
+              aria-label={streakSyncing ? "Syncing streak" : "Sync streak"}
+              title="Sync streak from recorded study days"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-orange-200 bg-orange-50 text-orange-600 active:scale-95 transition-transform disabled:opacity-50"
             >
-              <span>🔥</span>
-              <span className="text-[10px] font-black text-orange-600">{streak} day streak</span>
-              <Share2 size={10} className="text-orange-400" />
+              <RefreshCw size={14} className={streakSyncing ? "animate-spin" : ""} />
             </button>
-          )}
+          </div>
           {max_streak > 0 && (
             <span className="inline-flex items-center gap-1.5 bg-amber-50 border border-amber-100 px-3 py-1 rounded-full">
               <span>⚡</span>
@@ -630,6 +681,12 @@ export default function Dashboard() {
             );
           })()}
         </div>
+
+        {streakSyncResult && (
+          <p role="status" aria-live="polite" className={`mt-1.5 text-[11px] font-semibold ${streakSyncResult.failed ? "text-rose-600" : "text-orange-700"}`}>
+            {streakSyncResult.message}
+          </p>
+        )}
 
         {/* Overall level banner */}
         <OverallBanner level={overallLevel} score={Math.round(overallScore)} />
