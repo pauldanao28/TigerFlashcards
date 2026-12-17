@@ -1193,8 +1193,13 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     // persist before asking the server to award the ten-Pass daily streak.
     // If an existing flush was already running when this grade was added, run
     // again to pick up anything appended mid-flush.
-    await flushReviewQueue(user.id);
-    const pending = await flushReviewQueue(user.id);
+    // A single existing flush may already be uploading the earlier grades.
+    // Retry a newly appended batch rather than reconciling before the tenth
+    // review reaches Supabase. The UI still waits for server confirmation.
+    let pending = await flushReviewQueue(user.id);
+    for (let attempt = 0; attempt < 2 && pending.remaining > 0; attempt++) {
+      pending = await flushReviewQueue(user.id);
+    }
     if (pending.remaining > 0) {
       console.warn("Daily streak pending review-event synchronization.");
       return;
@@ -3383,10 +3388,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
               <div className="w-full rounded-2xl bg-orange-50 border border-orange-100 px-4 py-3 text-center">
                 <p className="text-xl font-black text-orange-600 tabular-nums">
-                  🔥 {goalStreak > 0 ? `${goalStreak} Day Streak` : streak > 0 ? `${streak} Day Streak` : "Daily Streak"}
+                  🔥 {goalStreak > 0 ? `${goalStreak} Day Streak` : streakSyncing ? "Goal reached!" : streak > 0 ? `${streak} Day Streak` : "Daily Streak"}
                 </p>
                 <p className="text-[10px] font-bold text-orange-500 mt-1">
-                  {goalStreak > 0 ? "Today's goal confirmed!" : streakSyncing ? "Confirming today's streak…" : streakSyncFailed ? "Streak not confirmed yet — keep studying to retry" : "Your last confirmed streak"}
+                  {goalStreak > 0 ? "Today's goal confirmed!" : streakSyncing ? "10 Passes completed — syncing your streak…" : streakSyncFailed ? "Streak not confirmed — tap Retry streak sync" : "Your last confirmed streak"}
                 </p>
               </div>
 
