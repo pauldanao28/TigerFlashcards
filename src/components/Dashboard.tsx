@@ -612,35 +612,23 @@ export default function Dashboard() {
             </button>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2 mt-2">
-          <div className="inline-flex items-center gap-1">
-            {streak > 0 && (
-              <button
-                type="button"
-                onClick={() => setIsStreakShareOpen(true)}
-                aria-label="Share your streak"
-                className="inline-flex items-center gap-1.5 bg-orange-50 border border-orange-100 px-3 py-1 rounded-full active:scale-95 transition-all"
-              >
-                <span>🔥</span>
-                <span className="text-[10px] font-black text-orange-600">{streak} day streak</span>
-                <Share2 size={10} className="text-orange-400" />
-              </button>
-            )}
+        <div className="flex flex-nowrap items-center gap-1.5 mt-2">
+          {streak > 0 && (
             <button
               type="button"
-              onClick={() => void syncStreak()}
-              disabled={streakSyncing}
-              aria-label={streakSyncing ? "Syncing streak" : "Sync streak"}
-              title="Sync streak from recorded study days"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-orange-200 bg-orange-50 text-orange-600 active:scale-95 transition-transform disabled:opacity-50"
+              onClick={() => { setStreakSyncResult(null); setIsStreakShareOpen(true); }}
+              aria-label="Open day streak sharing and sync"
+              className="inline-flex shrink-0 items-center gap-1 bg-orange-50 border border-orange-100 px-2.5 py-1 rounded-full active:scale-95 transition-all"
             >
-              <RefreshCw size={14} className={streakSyncing ? "animate-spin" : ""} />
+              <span>🔥</span>
+              <span className="text-[10px] font-black text-orange-600 whitespace-nowrap">{streak} day streak</span>
+              <Share2 size={10} className="text-orange-400" />
             </button>
-          </div>
+          )}
           {max_streak > 0 && (
-            <span className="inline-flex items-center gap-1.5 bg-amber-50 border border-amber-100 px-3 py-1 rounded-full">
+            <span className="inline-flex min-w-0 shrink items-center gap-1 bg-amber-50 border border-amber-100 px-2 py-1 rounded-full">
               <span>⚡</span>
-              <span className="text-[10px] font-black text-amber-600">{max_streak} best passes</span>
+              <span className="text-[10px] font-black text-amber-600 whitespace-nowrap">{max_streak} best passes</span>
             </span>
           )}
           {/* Total reviewed goal ring (Pass + Fail); 10 Pass-only Remembered is tracked in Study. */}
@@ -655,9 +643,9 @@ export default function Dashboard() {
                 disabled={!done}
                 onClick={() => setIsReviewsShareOpen(true)}
                 aria-label={done ? "Share your 100 reviews achievement" : `${daily_count} of 100 reviews today`}
-                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${done ? "bg-emerald-50 border-emerald-100 active:scale-95 transition-transform cursor-pointer" : "bg-slate-50 border-slate-100 cursor-default"}`}
+                className={`flex min-w-0 shrink items-center gap-1 px-1.5 py-1 rounded-full border ${done ? "bg-emerald-50 border-emerald-100 active:scale-95 transition-transform cursor-pointer" : "bg-slate-50 border-slate-100 cursor-default"}`}
               >
-                <svg width="28" height="28" viewBox="0 0 36 36" className="-rotate-90">
+                <svg width="24" height="24" viewBox="0 0 36 36" className="shrink-0 -rotate-90">
                   <circle cx="18" cy="18" r={radius} fill="none" strokeWidth="3.5" className="stroke-slate-100" />
                   <circle
                     cx="18" cy="18" r={radius} fill="none" strokeWidth="3.5"
@@ -672,7 +660,7 @@ export default function Dashboard() {
                   <span className={`text-[9px] font-black uppercase tracking-widest ${done ? "text-emerald-600" : "text-slate-400"}`}>
                     Reviewed
                   </span>
-                  <span className={`text-[11px] font-black ${done ? "text-emerald-600" : "text-slate-600"}`}>
+                  <span className={`text-[11px] font-black whitespace-nowrap ${done ? "text-emerald-600" : "text-slate-600"}`}>
                     {done ? `${REVIEW_TARGET}/${REVIEW_TARGET} ✓` : `${daily_count}/${REVIEW_TARGET}`}
                   </span>
                 </div>
@@ -681,12 +669,6 @@ export default function Dashboard() {
             );
           })()}
         </div>
-
-        {streakSyncResult && (
-          <p role="status" aria-live="polite" className={`mt-1.5 text-[11px] font-semibold ${streakSyncResult.failed ? "text-rose-600" : "text-orange-700"}`}>
-            {streakSyncResult.message}
-          </p>
-        )}
 
         {/* Overall level banner */}
         <OverallBanner level={overallLevel} score={Math.round(overallScore)} />
@@ -1485,13 +1467,31 @@ export default function Dashboard() {
               onClick={(e) => e.stopPropagation()}
               className="bg-white rounded-[2rem] w-full max-w-xs p-6 flex flex-col gap-3 shadow-2xl"
             >
-              <p className="text-center text-[10px] font-black uppercase tracking-widest text-slate-500">Share your streak</p>
+              <p className="text-center text-[10px] font-black uppercase tracking-widest text-slate-500">Your Day Streak</p>
+              <div className="text-center text-3xl font-black text-orange-600">🔥 {streak} days</div>
               <ShareButton
                 preview
                 params={{ kind: "streak", cards: daily_count }}
                 caption={`🔥 ${streak}-day streak learning Japanese on FlashKado! Join me:`}
                 className="bg-indigo-600 text-white shadow-lg shadow-indigo-200"
               />
+              <button
+                type="button"
+                onClick={() => void syncStreak()}
+                disabled={streakSyncing}
+                className="w-full flex items-center justify-center gap-2 rounded-xl border border-orange-200 bg-orange-50 px-4 py-3 text-xs font-black text-orange-700 disabled:opacity-50"
+              >
+                <RefreshCw size={15} className={streakSyncing ? "animate-spin" : ""} />
+                {streakSyncing ? "Syncing streak…" : "Sync Streak"}
+              </button>
+              <p className="text-center text-[10px] leading-relaxed text-slate-500">
+                Recovers qualifying days from saved study history.
+              </p>
+              {streakSyncResult && (
+                <p role="status" aria-live="polite" className={`text-center text-xs font-semibold ${streakSyncResult.failed ? "text-rose-600" : "text-orange-700"}`}>
+                  {streakSyncResult.message}
+                </p>
+              )}
               <button
                 onClick={() => setIsStreakShareOpen(false)}
                 className="mt-4 text-[10px] font-black uppercase tracking-widest text-slate-500"
