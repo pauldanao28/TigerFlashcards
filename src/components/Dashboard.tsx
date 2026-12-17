@@ -620,7 +620,7 @@ export default function Dashboard() {
           </div>
         </div>
         <div className="flex flex-nowrap items-center gap-1.5 mt-2">
-          {streak > 0 && (
+          {(
             <button
               type="button"
               onClick={() => { setStreakSyncResult(null); setIsStreakShareOpen(true); }}
@@ -1476,12 +1476,14 @@ export default function Dashboard() {
             >
               <p className="text-center text-[10px] font-black uppercase tracking-widest text-slate-500">Your Day Streak</p>
               <div className="text-center text-3xl font-black text-orange-600">🔥 {streak} days</div>
-              <ShareButton
-                preview
-                params={{ kind: "streak", cards: daily_count }}
-                caption={`🔥 ${streak}-day streak learning Japanese on FlashKado! Join me:`}
-                className="bg-indigo-600 text-white shadow-lg shadow-indigo-200"
-              />
+              {streak > 0 && (
+                <ShareButton
+                  preview
+                  params={{ kind: "streak", cards: daily_count }}
+                  caption={`🔥 ${streak}-day streak learning Japanese on FlashKado! Join me:`}
+                  className="bg-indigo-600 text-white shadow-lg shadow-indigo-200"
+                />
+              )}
               <button
                 type="button"
                 onClick={() => void syncStreak()}
