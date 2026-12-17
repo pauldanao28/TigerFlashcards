@@ -21,9 +21,9 @@ BEGIN
   IF v_user IS NULL THEN RAISE EXCEPTION 'Sign in required'; END IF;
   IF p_event_id IS NULL THEN RAISE EXCEPTION 'Event id required'; END IF;
   IF p_direction NOT IN ('jp_to_en','en_to_jp') THEN RAISE EXCEPTION 'Invalid direction'; END IF;
+  -- Do not drop genuine old offline grades after a long disconnected period.
   IF v_time IS NULL OR v_time > now() + interval '5 minutes'
-     OR v_time < now() - interval '30 days'
-  THEN RAISE EXCEPTION 'Review time outside supported sync window'; END IF;
+  THEN RAISE EXCEPTION 'Invalid or future review timestamp'; END IF;
 
   -- Serialize attempts on the same word and deduplicate retries across devices.
   PERFORM pg_advisory_xact_lock(hashtextextended(v_user::text || ':' || p_card_id::text, 0));
