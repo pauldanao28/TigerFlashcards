@@ -429,7 +429,14 @@ export default function Dashboard() {
       // per-card aggregation server-side (see its migration for why that's also
       // immune to PostgREST's 1000-row cap, not just faster) and persists the
       // recomputed vocab/grammar scores itself.
-      const { data: raw, error } = await supabase.rpc("get_dashboard_data", { p_today: today }).abortSignal(controller.signal);
+      // Keep Home responsive: reconcile the active streak alongside its existing
+      // dashboard fetch, not in a sequential second round-trip.
+      const [dashboardResult, streakResult] = await Promise.all([
+        supabase.rpc("get_dashboard_data", { p_today: today }).abortSignal(controller.signal),
+        supabase.rpc("reconcile_study_streak").abortSignal(controller.signal),
+      ]);
+      const { data: raw, error } = dashboardResult;
+      if (streakResult.error) console.warn("Dashboard streak reconciliation unavailable:", streakResult.error.message);
       clearTimeout(timeout);
       if (cancelled || controller.signal.aborted) return;
       if (error || !raw) { console.error("[dashboard load]", error?.code, error?.message); setLoadFailed(true); return; }
@@ -444,7 +451,7 @@ export default function Dashboard() {
         name: raw.name ?? null,
         avatar_url: raw.avatar_url ?? null,
         referral_code: raw.referral_code ?? null,
-        streak: raw.streak ?? 0,
+        streak: typeof streakResult.data === "number" ? streakResult.data : (raw.streak ?? 0),
         max_streak: raw.max_streak ?? 0,
         daily_count: raw.daily_count ?? 0,
         mastered_today: raw.mastered_today ?? 0,
