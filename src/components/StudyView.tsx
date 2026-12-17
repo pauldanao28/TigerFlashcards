@@ -401,6 +401,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   const { friends, fetchFriends, socialToast, dismissSocialToast } = useFriendsContext();
   const [showStreakBanner, setShowStreakBanner] = useState(false);
   const [goalStreak, setGoalStreak] = useState(0);
+  const [streakSyncing, setStreakSyncing] = useState(false);
+  const [streakSyncFailed, setStreakSyncFailed] = useState(false);
   const [sessionCards, setSessionCards] = useState(0);
   const [sessionPass, setSessionPass] = useState(0);
   const [sessionNewMastered, setSessionNewMastered] = useState(0);
@@ -441,6 +443,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
   const goalFired = useRef(false);
   const streakRequestDay = useRef<string | null>(null);
+  // A profile refresh begun before today's RPC must not roll back its result.
+  const confirmedStreakDayRef = useRef<string | null>(null);
   // Which Asia/Singapore calendar day dailyProgress/goalFired currently apply to.
   // Needed because this component can stay mounted across a real midnight rollover —
   // a backgrounded tab/PWA doesn't necessarily remount, and without this, dailyProgress
@@ -795,12 +799,15 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
             // 2. SAFE STREAK DISPLAY (No Auto-Reset)
             // We simply show whatever is in the DB.
             // We don't call .update() here anymore.
-            setStreak(p.streak_count || 0);
+            if (confirmedStreakDayRef.current !== todaySg) {
+              setStreak(p.streak_count || 0);
+            }
             maxComboRef.current = Math.max(maxComboRef.current, p.max_streak || 0);
             // Repair verified missed days using saved review events. The SQL migration
             // may not be deployed yet; in that case keep the existing streak as-is.
             void supabase.rpc("reconcile_study_streak").then(({ data: reconciled, error }) => {
-              if (!cancelled && !error && typeof reconciled === "number") {
+              if (!cancelled && !error && typeof reconciled === "number" &&
+                  confirmedStreakDayRef.current !== todaySg) {
                 setStreak(reconciled);
               }
             });
@@ -1177,12 +1184,17 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // (Asia/Singapore, same as the rest of the app's daily resets) no matter who calls it.
   const updateStreak = async () => {
     if (!user) return;
-    // Reconcile confirmed intervening study days before the normal daily update.
-    // A missing migration must not block today's streak update.
-    await supabase.rpc("reconcile_study_streak");
-    const { data, error } = await supabase.rpc("update_streak", { target_user_id: user.id });
+    // Reconciliation is useful for missed historical days but must not hold
+    // today's streak hostage on a stalled or unavailable RPC.
+    await Promise.race([
+      Promise.resolve(supabase.rpc("reconcile_study_streak")).catch(() => null),
+      new Promise(resolve => setTimeout(resolve, 2500)),
+    ]);
+    const { data, error } = await supabase.rpc("update_streak", { target_user_id: user.id })
+      .abortSignal(AbortSignal.timeout(10000));
     if (error) { console.error("Error updating streak:", error); return; }
     const newStreak = data as number;
+    confirmedStreakDayRef.current = singaporeDay();
     setStreak(newStreak);
     // Goal-met is the natural celebratory moment for a streak/mastery badge check —
     // see also Dashboard.tsx's on-load check, which catches badges (mastery, JLPT,
@@ -1408,6 +1420,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           if (!alreadyShown) {
             try { localStorage.setItem(recapKey, "1"); } catch {}
             setGoalStreak(0); // Don't show an unconfirmed streak number.
+            setStreakSyncFailed(false);
             setCelebrationQueue(prev => [...prev, { kind: "remembered" }]);
             navigator.vibrate?.([100, 50, 100, 50, 200]);
           }
@@ -1417,9 +1430,12 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           // offline-safe grade syncing. Retry on a later Pass if this request
           // fails, rather than showing the popup a second time.
           streakRequestDay.current = todaySg;
+          setStreakSyncing(true);
+          setStreakSyncFailed(false);
           updateStreak().then((newStreak) => {
             if (newStreak == null || progressDayRef.current !== todaySg) {
               if (streakRequestDay.current === todaySg) streakRequestDay.current = null;
+              setStreakSyncFailed(true);
               return;
             }
             notifyFriendsGoalMet();
@@ -1430,7 +1446,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           }).catch(error => {
             console.error("Streak update failed:", error);
             if (streakRequestDay.current === todaySg) streakRequestDay.current = null;
-          });
+            setStreakSyncFailed(true);
+          }).finally(() => setStreakSyncing(false));
         }
       }
 
@@ -3351,7 +3368,16 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
               <div className="text-center">
                 <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">You Remembered 10 Cards Today!</p>
                 <p className="text-3xl font-black text-slate-900 mt-1 italic">
-                  {goalStreak > 0 ? `${goalStreak} Day Streak 🔥` : "Great Work!"}
+                  Great Work!
+                </p>
+              </div>
+
+              <div className="w-full rounded-2xl bg-orange-50 border border-orange-100 px-4 py-3 text-center">
+                <p className="text-xl font-black text-orange-600 tabular-nums">
+                  🔥 {goalStreak > 0 ? `${goalStreak} Day Streak` : streak > 0 ? `${streak} Day Streak` : "Daily Streak"}
+                </p>
+                <p className="text-[10px] font-bold text-orange-500 mt-1">
+                  {goalStreak > 0 ? "Today's goal confirmed!" : streakSyncing ? "Confirming today's streak…" : streakSyncFailed ? "Streak not confirmed yet — keep studying to retry" : "Your last confirmed streak"}
                 </p>
               </div>
 
