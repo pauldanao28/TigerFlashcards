@@ -112,8 +112,10 @@ BEGIN
   FROM public.study_review_events
   WHERE user_id = v_user AND passed
     AND (reviewed_at AT TIME ZONE 'Asia/Singapore')::date = v_today;
-  -- Even if not qualified yet, reconcile older saved events and expire gaps.
-  -- A queued offline review can later qualify its original study day.
+  IF NOT v_qualified THEN
+    RAISE EXCEPTION 'Daily streak not yet verified: 10 recorded passes required';
+  END IF;
+  -- The date of each saved review (not upload time) is used by reconciliation.
   RETURN public.reconcile_study_streak();
 END;
 $$;
