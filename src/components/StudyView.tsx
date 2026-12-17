@@ -38,6 +38,7 @@ import ListeningQuiz from "@/components/ListeningQuiz";
 import AddWordsSheet from "@/components/AddWordsSheet";
 import { FlashcardData } from "@/lib/types";
 import { upsertScoreOrQueue, flushScoreQueue, readScoreQueue } from "@/lib/offlineScoreQueue";
+import { enqueueReview, flushReviewQueue, readReviewQueue } from "@/lib/offlineReviewQueue";
 import { useIsMiniViewport } from "@/lib/useMiniViewport";
 import { motion, AnimatePresence } from "framer-motion";
 import { Plus, History, Star, X, Menu, Zap, ExternalLink, Filter, Volume2, WifiOff, Check, ChartNoAxesColumn } from "lucide-react";
@@ -934,13 +935,16 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // session that was closed before it could sync).
   useEffect(() => {
     if (!user) return;
-    setPendingSyncCount(readScoreQueue(user.id).length);
+    setPendingSyncCount(readScoreQueue(user.id).length + readReviewQueue(user.id).length);
 
     const runFlush = async () => {
-      const { flushed, remaining } = await flushScoreQueue(user.id);
-      setPendingSyncCount(remaining);
-      if (flushed > 0) {
-        setJustSyncedCount(flushed);
+      const [scores, reviews] = await Promise.all([
+        flushScoreQueue(user.id),
+        flushReviewQueue(user.id),
+      ]);
+      setPendingSyncCount(scores.remaining + reviews.remaining);
+      if (scores.flushed + reviews.flushed > 0) {
+        setJustSyncedCount(scores.flushed + reviews.flushed);
         setTimeout(() => setJustSyncedCount(null), 2200);
       }
     };
@@ -1184,12 +1188,16 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // (Asia/Singapore, same as the rest of the app's daily resets) no matter who calls it.
   const updateStreak = async () => {
     if (!user) return;
-    // Reconciliation is useful for missed historical days but must not hold
-    // today's streak hostage on a stalled or unavailable RPC.
-    await Promise.race([
-      Promise.resolve(supabase.rpc("reconcile_study_streak")).catch(() => null),
-      new Promise(resolve => setTimeout(resolve, 2500)),
-    ]);
+    // A grade is queued before sending; wait for the actual review events to
+    // persist before asking the server to award the ten-Pass daily streak.
+    // If an existing flush was already running when this grade was added, run
+    // again to pick up anything appended mid-flush.
+    await flushReviewQueue(user.id);
+    const pending = await flushReviewQueue(user.id);
+    if (pending.remaining > 0) {
+      console.warn("Daily streak pending review-event synchronization.");
+      return;
+    }
     const { data, error } = await supabase.rpc("update_streak", { target_user_id: user.id })
       .abortSignal(AbortSignal.timeout(10000));
     if (error) { console.error("Error updating streak:", error); return; }
@@ -1318,28 +1326,25 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       if (reviewsToday < REVIEW_TARGET && reviewsToday + 1 >= REVIEW_TARGET) {
         enqueueExtra({ kind: "reviewed", count: REVIEW_TARGET }, `reviewed_${singaporeDay()}`);
       }
-      // Server-side review history is the source of truth for return retention.
-      // First recorded review establishes the baseline; later reviews measure gaps.
-      supabase.rpc("record_study_review", {
-        p_card_id: currentCard.id,
-        p_direction: language === "jp" ? "jp_to_en" : "en_to_jp",
-        p_passed: isPass,
-      }).then(({ error }) => {
-        if (error) console.warn("Review history could not be saved:", error.message);
-        else {
-          void refreshReturnRetention();
-          // Update the displayed history immediately after a successful save.
-          // Avoid waiting for another request just to paint the new dot.
-          const direction = language === "jp" ? "jp_to_en" : "en_to_jp";
-          const key = `${user.id}:${currentCard.id}:${direction}`;
-          const prior = recentReviewCache.current.get(key) ?? [];
-          const updated = [...prior, isPass].slice(-10);
-          recentReviewCache.current.set(key, updated);
-          try { sessionStorage.setItem("study_last10_" + key, JSON.stringify(updated)); } catch { /* ignore */ }
-          setRecentCardReviews(prev => prev?.cardId === currentCard.id && prev.direction === direction
-            ? { cardId: currentCard.id, direction, results: updated } : prev);
-        }
-      });
+      // Every grade is an immutable, idempotent event. Save it locally before
+      // any network request, then send with an event UUID and original timestamp.
+      // Failed writes survive PWA restarts and are retried on reconnect/focus.
+      const reviewSaved = enqueueReview(user.id, currentCard.id, mode, isPass);
+      if (!reviewSaved) console.error("Review not stored locally; browser storage unavailable");
+      void flushReviewQueue(user.id).then(({ remaining }) => {
+        setPendingSyncCount(readScoreQueue(user.id).length + remaining);
+        if (remaining === 0) void refreshReturnRetention();
+      }).catch(error => console.warn("Review retry queued:", error));
+
+      // Update the local history immediately; the queue is the durable backing
+      // while the server is temporarily unavailable.
+      const reviewKey = `${user.id}:${currentCard.id}:${mode}`;
+      const prior = recentReviewCache.current.get(reviewKey) ?? [];
+      const updated = [...prior, isPass].slice(-10);
+      recentReviewCache.current.set(reviewKey, updated);
+      try { sessionStorage.setItem("study_last10_" + reviewKey, JSON.stringify(updated)); } catch {}
+      setRecentCardReviews(prev => prev?.cardId === currentCard.id && prev.direction === mode
+        ? { cardId: currentCard.id, direction: mode, results: updated } : prev);
 
       // Session stats
       setSessionCards((prev) => prev + 1);
