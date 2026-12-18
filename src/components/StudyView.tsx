@@ -403,6 +403,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   const { friends, fetchFriends, socialToast, dismissSocialToast } = useFriendsContext();
   const [showStreakBanner, setShowStreakBanner] = useState(false);
   const [goalStreak, setGoalStreak] = useState(0);
+  // Recap-only optimistic preview; never write a provisional number to the
+  // profile or global streak. The server response remains authoritative.
+  const [previewStreak, setPreviewStreak] = useState<number | null>(null);
+  const [previewIncrement, setPreviewIncrement] = useState(false);
   const [streakSyncing, setStreakSyncing] = useState(false);
   const streakSyncingRef = useRef(false);
   streakSyncingRef.current = streakSyncing;
@@ -449,6 +453,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   const streakRequestDay = useRef<string | null>(null);
   // A profile refresh begun before today's RPC must not roll back its result.
   const confirmedStreakDayRef = useRef<string | null>(null);
+  const lastCreditedStreakDayRef = useRef<string | null>(null);
   // Which Asia/Singapore calendar day dailyProgress/goalFired currently apply to.
   // Needed because this component can stay mounted across a real midnight rollover —
   // a backgrounded tab/PWA doesn't necessarily remount, and without this, dailyProgress
@@ -789,6 +794,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
             // calendar date (set by the update_streak RPC), so compare against that same
             // timezone rather than the device's own, or this can silently mismatch too.
             const todaySg = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
+            if (confirmedStreakDayRef.current !== todaySg) {
+              lastCreditedStreakDayRef.current = p.last_review_date ?? null;
+            }
             if (p.last_review_date === todaySg) {
               setDailyProgress(DAILY_GOAL);
               // A server-confirmed streak isn't proof that the recap appeared on
@@ -1211,7 +1219,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     if (error) { console.error("Error updating streak:", error); return; }
     const newStreak = data as number;
     confirmedStreakDayRef.current = singaporeDay();
+    lastCreditedStreakDayRef.current = singaporeDay();
     setStreak(newStreak);
+    setPreviewStreak(null);
     // Goal-met is the natural celebratory moment for a streak/mastery badge check —
     // see also Dashboard.tsx's on-load check, which catches badges (mastery, JLPT,
     // friends) that don't require hitting today's goal at all.
@@ -1435,7 +1445,17 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           goalFired.current = true;
           if (!alreadyShown) {
             try { localStorage.setItem(recapKey, "1"); } catch {}
-            setGoalStreak(0); // Don't show an unconfirmed streak number.
+            setGoalStreak(0);
+            // Preview the expected outcome immediately. Continue a streak only
+            // when the last confirmed study day was yesterday; otherwise begin
+            // at Day 1. This is an estimate until queued reviews are verified.
+            const yesterday = new Date(`${todaySg}T12:00:00+08:00`);
+            yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+            const yesterdaySg = yesterday.toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
+            const lastDay = lastCreditedStreakDayRef.current;
+            const continues = lastDay === yesterdaySg && streak > 0;
+            setPreviewStreak(lastDay === todaySg ? streak : continues ? streak + 1 : 1);
+            setPreviewIncrement(lastDay !== todaySg);
             setStreakSyncFailed(false);
             setCelebrationQueue(prev => [...prev, { kind: "remembered" }]);
             navigator.vibrate?.([100, 50, 100, 50, 200]);
@@ -1590,6 +1610,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           setStreakSyncFailed(true);
         } else {
           setGoalStreak(result);
+          setPreviewStreak(null);
           streakRequestDay.current = today;
           setStreakSyncFailed(false);
         }
@@ -3448,10 +3469,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
               <div className="w-full rounded-2xl bg-orange-50 border border-orange-100 px-4 py-3 text-center">
                 <p className="text-xl font-black text-orange-600 tabular-nums">
-                  🔥 {goalStreak > 0 ? `${goalStreak} Day Streak` : streakSyncing ? "Goal reached!" : streak > 0 ? `${streak} Day Streak` : "Daily Streak"}
+                  🔥 {goalStreak > 0 ? `${goalStreak} Day Streak` : previewStreak != null ? `${previewStreak} Day Streak` : streakSyncing ? "Goal reached!" : streak > 0 ? `${streak} Day Streak` : "Daily Streak"}
                 </p>
                 <p className="text-[10px] font-bold text-orange-500 mt-1">
-                  {goalStreak > 0 ? "Today's goal confirmed!" : streakSyncing ? "10 Passes completed — syncing your streak…" : streakSyncFailed ? "Streak not confirmed — tap Retry streak sync" : "Your last confirmed streak"}
+                  {goalStreak > 0 ? "Today's goal confirmed!" : streakSyncFailed ? "Estimated streak — sync pending. Tap Retry streak sync" : previewStreak != null ? `${previewIncrement ? "+1 day earned locally · " : ""}Syncing to cloud…` : streakSyncing ? "10 Passes completed — syncing your streak…" : "Your last confirmed streak"}
                 </p>
               </div>
 
@@ -3468,6 +3489,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                         return;
                       }
                       setGoalStreak(newStreak);
+                      setPreviewStreak(null);
                       streakRequestDay.current = singaporeDay();
                     }).catch(error => {
                       console.error("Streak retry failed:", error);
