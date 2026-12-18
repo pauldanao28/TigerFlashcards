@@ -404,6 +404,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   const [showStreakBanner, setShowStreakBanner] = useState(false);
   const [goalStreak, setGoalStreak] = useState(0);
   const [streakSyncing, setStreakSyncing] = useState(false);
+  const streakSyncingRef = useRef(false);
+  streakSyncingRef.current = streakSyncing;
   const [streakSyncFailed, setStreakSyncFailed] = useState(false);
   const [sessionCards, setSessionCards] = useState(0);
   const [sessionPass, setSessionPass] = useState(0);
@@ -1577,7 +1579,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       if (cancelled || inFlight || !navigator.onLine ||
           progressDayRef.current !== today ||
           confirmedStreakDayRef.current === today ||
-          streakSyncing) return;
+          streakSyncingRef.current) return;
       inFlight = true;
       setStreakSyncing(true);
       setStreakSyncFailed(false);
@@ -1619,7 +1621,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     // updateStreak uses the current authenticated user; don't resubscribe on
     // each grade or score refresh, only on the goal/retry state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, user?.id, dailyProgress >= DAILY_GOAL, streakSyncing]);
+  }, [active, user?.id, dailyProgress >= DAILY_GOAL]);
 
   // Quick toggle beside the language pill — mirrors the Settings switch so Reflex
   // Mode doesn't require a trip to Cards > Settings to turn on mid-session.
