@@ -1540,7 +1540,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         scores_json: newScores,
         updated_at: new Date().toISOString(),
         ...(reflexPatch ?? {}),
-      }).then(({ pendingCount }) => setPendingSyncCount(pendingCount));
+      }).then(() => setPendingSyncCount(
+        readScoreQueue(user.id).length + readReviewQueue(user.id).length,
+      ));
     },
     [
       currentCard,
@@ -1562,6 +1564,62 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     ],
   );
   // Add the dependencies used inside the function
+
+  // Reattempt any unfinished daily-goal confirmation while Study stays open.
+  // Previously a failed/offline upload could leave the recap on yesterday's
+  // streak indefinitely unless the user graded an ELEVENTH card or tapped Retry.
+  useEffect(() => {
+    if (!active || !user?.id || dailyProgress < DAILY_GOAL) return;
+    let cancelled = false;
+    let inFlight = false;
+    const retry = async () => {
+      const today = singaporeDay();
+      if (cancelled || inFlight || !navigator.onLine ||
+          progressDayRef.current !== today ||
+          confirmedStreakDayRef.current === today ||
+          streakSyncing) return;
+      inFlight = true;
+      setStreakSyncing(true);
+      setStreakSyncFailed(false);
+      try {
+        const result = await updateStreak();
+        if (cancelled || progressDayRef.current !== today) return;
+        if (result == null) {
+          setStreakSyncFailed(true);
+        } else {
+          setGoalStreak(result);
+          streakRequestDay.current = today;
+          setStreakSyncFailed(false);
+        }
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Automatic streak retry failed:", error);
+          setStreakSyncFailed(true);
+        }
+      } finally {
+        inFlight = false;
+        if (!cancelled) setStreakSyncing(false);
+      }
+    };
+    // A pending event may be awaiting connection restoration or a prior flush.
+    // Do not block a review or render; retry on visibility and periodically.
+    const timer = window.setInterval(() => { void retry(); }, 15000);
+    const onOnline = () => { void retry(); };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void retry();
+    };
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+    // updateStreak uses the current authenticated user; don't resubscribe on
+    // each grade or score refresh, only on the goal/retry state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, user?.id, dailyProgress >= DAILY_GOAL, streakSyncing]);
 
   // Quick toggle beside the language pill — mirrors the Settings switch so Reflex
   // Mode doesn't require a trip to Cards > Settings to turn on mid-session.
