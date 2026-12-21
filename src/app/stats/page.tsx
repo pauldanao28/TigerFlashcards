@@ -566,10 +566,14 @@ function StatsContent() {
             last_reviewed_at: score?.updated_at ?? null,
           } as FlashcardData);
         }
-        setCards([...flattened]);
-        setInitLoading(false);
+        // Assemble the dataset off-screen. Publishing each partial batch makes
+        // the client-side filtered/sorted list reorder visibly on every response.
+        // Keep the existing cached list (if any) stable until all pages arrive.
       }
 
+      // Publish the complete snapshot once; sorting/filtering now run only once.
+      setCards(flattened);
+      setInitLoading(false);
       const freshCache: StatsCardsCache = {
         userId, cards: flattened, deckId, fetchedAt: Date.now(),
       };
