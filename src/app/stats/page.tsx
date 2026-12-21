@@ -281,9 +281,11 @@ function StatsContent() {
             setInitLoading(false);
           }
 
-          const [, deckId] = await Promise.all([
+          // The deck is the only required request for the Cards screen.
+          // Optional stats/settings must not block card loading if unavailable.
+          const deckId = await fetchDefaultDeck();
+          void Promise.allSettled([
             fetchProfile(),
-            fetchDefaultDeck(),
             fetchStarterPacks(),
             fetchDailyStruggles(),
             fetchDailyExplainedLines(),
@@ -294,7 +296,10 @@ function StatsContent() {
           if ((!cached || !isCardsSnapshotValid(user.id, cached)) && !deckId) setInitLoading(false);
         } catch (error) {
           console.error("Error loading stats:", error);
-          setCardsLoadError("Could not load your deck. Please retry.");
+          const detail = error && typeof error === "object"
+            ? error as { code?: string; message?: string }
+            : null;
+          setCardsLoadError(`Deck lookup failed${detail?.code ? ` (${detail.code})` : ""}: ${detail?.message ?? String(error)}`);
           setInitLoading(false);
         }
       }
@@ -512,29 +517,34 @@ function StatsContent() {
         .select(`*, deck_cards!inner(deck_id, added_at), user_scores(scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at)`)
         .eq("deck_cards.deck_id", defaultDeckId)
         .eq("user_scores.user_id", user.id)
-        .order("added_at", { foreignTable: "deck_cards", ascending: false })
         .order("id", { ascending: true })
         .range(from, from + PAGE_SIZE - 1)
         .abortSignal(AbortSignal.timeout(15000));
 
-      // Most decks fit in two pages. Fetch them concurrently instead of waiting
-      // for page one before even starting page two.
-      const [first, second] = await Promise.all([fetchPage(0), fetchPage(PAGE_SIZE)]);
-      const allData: any[] = [...(first.data ?? []), ...(second.data ?? [])];
-      let error = first.error || second.error;
-      if (!error && second.data?.length === PAGE_SIZE) {
-        for (let from = PAGE_SIZE * 2; ; from += PAGE_SIZE) {
-          const { data: page, error: pageErr } = await fetchPage(from);
-          if (pageErr) { error = pageErr; break; }
-          if (page) allData.push(...page);
-          if (!page || page.length < PAGE_SIZE) break;
+      // Same stable master-card order as Study. Ordering by an embedded
+      // deck_cards field can be rejected by PostgREST or produce an expensive
+      // query; the Cards tab must not depend on that relational sort.
+      const fetchWithRetry = async (from: number) => {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const result = await fetchPage(from);
+            if (!result.error) return result;
+            if (attempt === 2) throw result.error;
+            console.warn("Cards page fetch retry:", result.error.code, result.error.message);
+          } catch (error) {
+            if (attempt === 2) throw error;
+          }
+          await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
         }
-      }
+        throw new Error("Card pagination failed");
+      };
 
-      if (error) {
-        console.error("Cards fetch failed:", error.message);
-        setCardsLoadError("Could not load your cards. Check your connection and try again.");
-        return;
+      const allData: any[] = [];
+      for (let from = 0; ; from += PAGE_SIZE) {
+        const result = await fetchWithRetry(from);
+        const page = result.data ?? [];
+        allData.push(...page);
+        if (page.length < PAGE_SIZE) break;
       }
 
       const flattened = allData.map((card: any) => ({
@@ -559,7 +569,16 @@ function StatsContent() {
       }
     } catch (err) {
       console.error("Unexpected Cards Fetch Error:", err);
-      setCardsLoadError("Cards are taking too long to load. Please retry.");
+      const detail = err && typeof err === "object"
+        ? err as { code?: string; message?: string; name?: string }
+        : null;
+      setCardsLoadError(
+        detail?.code
+          ? `Cards request failed (${detail.code}): ${detail.message ?? "Unknown error"}`
+          : detail?.name === "AbortError" || detail?.name === "TimeoutError"
+            ? "Cards request timed out. Check the connection, then retry."
+            : `Cards request failed: ${detail?.message ?? String(err)}`,
+      );
     } finally {
       setCardsLoading(false);
       setInitLoading(false);
