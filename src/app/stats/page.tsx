@@ -98,6 +98,8 @@ function StatsContent() {
   const [cards, setCards] = useState<FlashcardData[]>(() => initialCache?.cards ?? []);
   const [loading, setLoading] = useState(false);
   const [initLoading, setInitLoading] = useState(!initialCache);
+  const [cardsLoadError, setCardsLoadError] = useState<string | null>(null);
+  const [cardsRetryAttempt, setCardsRetryAttempt] = useState(0);
   const [cardsLoading, setCardsLoading] = useState(false);
   const [userBlocklist, setUserBlocklist] = useState<string[]>([]);
   const [showSettings, setShowSettings] = useState(false);
@@ -292,13 +294,14 @@ function StatsContent() {
           if ((!cached || !isCardsSnapshotValid(user.id, cached)) && !deckId) setInitLoading(false);
         } catch (error) {
           console.error("Error loading stats:", error);
+          setCardsLoadError("Could not load your deck. Please retry.");
           setInitLoading(false);
         }
       }
     };
 
     if (active) initData();
-  }, [user?.id, active]);
+  }, [user?.id, active, cardsRetryAttempt]);
 
   // 2. ONLY fetch cards once we have a valid Deck ID — runs even after a cache hit above,
   // to revalidate that snapshot in the background (stale-while-revalidate).
@@ -316,7 +319,7 @@ function StatsContent() {
       return;
     }
     fetchCards();
-  }, [user?.id, defaultDeckId, active]);
+  }, [user?.id, defaultDeckId, active, cardsRetryAttempt]);
 
   // Struggling/Explained Today are both written to from Study — often a *separate*
   // window (the Mini Mode popup), not just a different in-app page. visibilitychange
@@ -368,19 +371,23 @@ function StatsContent() {
   // Returns the deck id (or null if the user has none) so the caller can tell whether
   // there's a card fetch to wait for before revealing the page.
   const fetchDefaultDeck = async (): Promise<string | null> => {
-    const { data } = await supabase
+    if (!user) return null;
+    // Avoid .single() on a default-only lookup: older accounts can have a
+    // perfectly usable deck without is_default = true.
+    const { data, error } = await supabase
       .from("decks")
-      .select("id, title")
-      .eq("user_id", user?.id)
-      .eq("is_default", true)
-      .single();
-    if (data) {
-      setDefaultDeckId(data.id);
-      setDeckTitle(data.title);
-      setTempTitle(data.title);
-      return data.id;
-    }
-    return null;
+      .select("id, title, is_default")
+      .eq("user_id", user.id)
+      .order("is_default", { ascending: false })
+      .limit(1)
+      .abortSignal(AbortSignal.timeout(12000));
+    if (error) throw error;
+    const deck = data?.[0];
+    if (!deck) return null;
+    setDefaultDeckId(deck.id);
+    setDeckTitle(deck.title);
+    setTempTitle(deck.title);
+    return deck.id;
   };
 
   // "Struggling Today" — cards graded Fail at least DAILY_STRUGGLE_THRESHOLD times today
@@ -490,6 +497,7 @@ function StatsContent() {
     if (!user || !defaultDeckId) return;
 
     setCardsLoading(true);
+    setCardsLoadError(null);
     try {
       // One paginated fetch of full card data — this used to be two full passes over the
       // same deck (a lean scores-only pass just to show stat numbers fast, then a full
@@ -498,7 +506,7 @@ function StatsContent() {
       // after every page has landed (not per-page) — updating them as each page arrived
       // made the numbers visibly count up page by page (0 → 1000 → 2000 → 2900) instead
       // of just appearing once, correct.
-      const PAGE_SIZE = 1000;
+      const PAGE_SIZE = 500;
       const fetchPage = (from: number) => supabase
         .from("master_cards")
         .select(`*, deck_cards!inner(deck_id, added_at), user_scores(scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at)`)
@@ -506,7 +514,8 @@ function StatsContent() {
         .eq("user_scores.user_id", user.id)
         .order("added_at", { foreignTable: "deck_cards", ascending: false })
         .order("id", { ascending: true })
-        .range(from, from + PAGE_SIZE - 1);
+        .range(from, from + PAGE_SIZE - 1)
+        .abortSignal(AbortSignal.timeout(15000));
 
       // Most decks fit in two pages. Fetch them concurrently instead of waiting
       // for page one before even starting page two.
@@ -522,7 +531,11 @@ function StatsContent() {
         }
       }
 
-      if (error) { console.error("Fetch Error:", (error as any).message); return; }
+      if (error) {
+        console.error("Cards fetch failed:", error.message);
+        setCardsLoadError("Could not load your cards. Check your connection and try again.");
+        return;
+      }
 
       const flattened = allData.map((card: any) => ({
         ...card,
@@ -545,7 +558,8 @@ function StatsContent() {
         savePersistedCardsCache(freshCache);
       }
     } catch (err) {
-      console.error("Unexpected Fetch Error:", err);
+      console.error("Unexpected Cards Fetch Error:", err);
+      setCardsLoadError("Cards are taking too long to load. Please retry.");
     } finally {
       setCardsLoading(false);
       setInitLoading(false);
@@ -1094,7 +1108,22 @@ function StatsContent() {
 
 
 
-  if (initLoading && !initialCache && cards.length === 0) return <LoadingScreen />;
+  if (initLoading && !initialCache && cards.length === 0 && !cardsLoadError) return <LoadingScreen />;
+  if (cardsLoadError && cards.length === 0) return (
+    <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4 px-6 text-center">
+      <p className="font-black text-slate-800">Unable to load Cards</p>
+      <p className="text-sm text-slate-500">{cardsLoadError}</p>
+      <button
+        type="button"
+        className="rounded-xl bg-indigo-600 px-6 py-3 text-white text-sm font-black"
+        onClick={() => {
+          setCardsLoadError(null);
+          setInitLoading(true);
+          setCardsRetryAttempt(n => n + 1);
+        }}
+      >Retry loading Cards</button>
+    </div>
+  );
 
   return (
     <div className="min-h-screen bg-slate-50 pb-20 md:pb-0">
