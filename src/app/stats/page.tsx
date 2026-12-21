@@ -503,72 +503,80 @@ function StatsContent() {
 
     setCardsLoading(true);
     setCardsLoadError(null);
+    const userId = user.id;
+    const deckId = defaultDeckId;
+    const flattened: FlashcardData[] = [];
     try {
-      // One paginated fetch of full card data — this used to be two full passes over the
-      // same deck (a lean scores-only pass just to show stat numbers fast, then a full
-      // pass for the card list), which doubled the requests and data transferred for no
-      // real benefit: the full rows already carry scores_json too. Stats are set once
-      // after every page has landed (not per-page) — updating them as each page arrived
-      // made the numbers visibly count up page by page (0 → 1000 → 2000 → 2900) instead
-      // of just appearing once, correct.
-      const PAGE_SIZE = 500;
-      const fetchPage = (from: number) => supabase
-        .from("master_cards")
-        .select(`*, deck_cards!inner(deck_id, added_at), user_scores(scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at)`)
-        .eq("deck_cards.deck_id", defaultDeckId)
-        .eq("user_scores.user_id", user.id)
-        .order("id", { ascending: true })
-        .range(from, from + PAGE_SIZE - 1)
-        .abortSignal(AbortSignal.timeout(15000));
+      // First page the tiny deck_cards link rows. The old query embedded
+      // deck_cards + user_scores into master_cards with select("*"), which
+      // repeatedly timed out even when limited to 500 cards.
+      const LINKS_PAGE = 500;
+      const links: { card_id: string; added_at: string | null }[] = [];
+      for (let from = 0; ; from += LINKS_PAGE) {
+        const { data, error } = await supabase
+          .from("deck_cards")
+          .select("card_id, added_at")
+          .eq("deck_id", deckId)
+          .order("card_id", { ascending: true })
+          .range(from, from + LINKS_PAGE - 1)
+          .abortSignal(AbortSignal.timeout(20000));
+        if (error) throw error;
+        links.push(...(data ?? []));
+        if (!data || data.length < LINKS_PAGE) break;
+      }
 
-      // Same stable master-card order as Study. Ordering by an embedded
-      // deck_cards field can be rejected by PostgREST or produce an expensive
-      // query; the Cards tab must not depend on that relational sort.
-      const fetchWithRetry = async (from: number) => {
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            const result = await fetchPage(from);
-            if (!result.error) return result;
-            if (attempt === 2) throw result.error;
-            console.warn("Cards page fetch retry:", result.error.code, result.error.message);
-          } catch (error) {
-            if (attempt === 2) throw error;
-          }
-          await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+      // Fetch a small batch of cards + ONLY this user's score rows. No
+      // relational inner join or full-deck JSON aggregation in PostgREST.
+      // Render the first batch straight away so a slow later batch does not
+      // leave the entire Cards tab stuck on the loading screen.
+      const BATCH = 100;
+      for (let from = 0; from < links.length; from += BATCH) {
+        const batch = links.slice(from, from + BATCH);
+        const ids = batch.map(link => link.card_id);
+        const [cardRes, scoreRes] = await Promise.all([
+          supabase.from("master_cards")
+            .select("*")
+            .in("id", ids)
+            .abortSignal(AbortSignal.timeout(20000)),
+          supabase.from("user_scores")
+            .select("card_id, scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at")
+            .eq("user_id", userId)
+            .in("card_id", ids)
+            .abortSignal(AbortSignal.timeout(20000)),
+        ]);
+        if (cardRes.error) throw cardRes.error;
+        if (scoreRes.error) throw scoreRes.error;
+        const byScore = new Map((scoreRes.data ?? []).map(score => [score.card_id, score]));
+        const byCard = new Map((cardRes.data ?? []).map(card => [card.id, card]));
+        for (const link of batch) {
+          const card = byCard.get(link.card_id);
+          if (!card) continue;
+          const score = byScore.get(link.card_id);
+          flattened.push({
+            ...card,
+            added_to_deck_at: link.added_at,
+            scores: score?.scores_json || {
+              jp_to_en: { pass: 0, fail: 0, total: 0, percent: 0 },
+              en_to_jp: { pass: 0, fail: 0, total: 0, percent: 0 },
+            },
+            is_priority: score?.is_priority || false,
+            prioritized_at: score?.prioritized_at || null,
+            reflex_time_total_ms: score?.reflex_time_total_ms ?? 0,
+            reflex_attempts: score?.reflex_attempts ?? 0,
+            last_reviewed_at: score?.updated_at ?? null,
+          } as FlashcardData);
         }
-        throw new Error("Card pagination failed");
+        setCards([...flattened]);
+        setInitLoading(false);
+      }
+
+      const freshCache: StatsCardsCache = {
+        userId, cards: flattened, deckId, fetchedAt: Date.now(),
       };
-
-      const allData: any[] = [];
-      for (let from = 0; ; from += PAGE_SIZE) {
-        const result = await fetchWithRetry(from);
-        const page = result.data ?? [];
-        allData.push(...page);
-        if (page.length < PAGE_SIZE) break;
-      }
-
-      const flattened = allData.map((card: any) => ({
-        ...card,
-        added_to_deck_at: card.deck_cards?.[0]?.added_at,
-        scores: card.user_scores?.[0]?.scores_json || {
-          jp_to_en: { pass: 0, fail: 0, total: 0, percent: 0 },
-          en_to_jp: { pass: 0, fail: 0, total: 0, percent: 0 },
-        },
-        is_priority: card.user_scores?.[0]?.is_priority || false,
-        prioritized_at: card.user_scores?.[0]?.prioritized_at || null,
-        reflex_time_total_ms: card.user_scores?.[0]?.reflex_time_total_ms ?? 0,
-        reflex_attempts: card.user_scores?.[0]?.reflex_attempts ?? 0,
-        last_reviewed_at: card.user_scores?.[0]?.updated_at ?? null,
-      }));
-
-      setCards(flattened);
-      if (user && defaultDeckId) {
-        const freshCache: StatsCardsCache = { userId: user.id, cards: flattened, deckId: defaultDeckId, fetchedAt: Date.now() };
-        _statsCardsCache = freshCache;
-        savePersistedCardsCache(freshCache);
-      }
+      _statsCardsCache = freshCache;
+      savePersistedCardsCache(freshCache);
     } catch (err) {
-      console.error("Unexpected Cards Fetch Error:", err);
+      console.error("Cards batch fetch failed:", err);
       const detail = err && typeof err === "object"
         ? err as { code?: string; message?: string; name?: string }
         : null;
@@ -576,7 +584,7 @@ function StatsContent() {
         detail?.code
           ? `Cards request failed (${detail.code}): ${detail.message ?? "Unknown error"}`
           : detail?.name === "AbortError" || detail?.name === "TimeoutError"
-            ? "Cards request timed out. Check the connection, then retry."
+            ? "Card loading timed out. Try Retry to resume."
             : `Cards request failed: ${detail?.message ?? String(err)}`,
       );
     } finally {
