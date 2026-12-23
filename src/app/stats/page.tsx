@@ -1212,6 +1212,25 @@ function StatsContent() {
       </header>
       <main className="min-h-screen bg-slate-50 px-8 pb-8 pt-12">
         <div className="max-w-5xl mx-auto">
+          {cardsLoading && cards.length > 0 && (
+            <div className="mb-4 flex items-center gap-2 text-xs text-slate-500" role="status">
+              <Loader2 size={14} className="animate-spin" />
+              Loading remaining cards in the background…
+            </div>
+          )}
+          {cardsLoadError && cards.length > 0 && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900" role="alert">
+              <span>Some cards are not loaded yet. {cardsLoadError}</span>
+              <button
+                type="button"
+                className="rounded-lg bg-white px-3 py-2 font-bold text-amber-900"
+                onClick={() => {
+                  setCardsLoadError(null);
+                  setCardsRetryAttempt(n => n + 1);
+                }}
+              >Retry background load</button>
+            </div>
+          )}
 
           {/* Settings — full-screen overlay, same pattern as the quiz components */}
           {showSettings && (
