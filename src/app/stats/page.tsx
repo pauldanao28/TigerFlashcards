@@ -140,6 +140,7 @@ function StatsContent() {
   const [tempTitle, setTempTitle] = useState("");
   const [starterPacks, setStarterPacks] = useState<any[]>([]);
   const [ownedPacks, setOwnedPacks] = useState<string[]>([]);
+  const [ownedPacksLoaded, setOwnedPacksLoaded] = useState(false);
   const [triage, setTriage] = useState<{ packName: string; cards: TriageCard[] } | null>(null);
   const [swipeOnly, setSwipeOnly] = useState(false);
   const [dailyStruggles, setDailyStruggles] = useState<
@@ -362,7 +363,8 @@ function StatsContent() {
       setAutoPlayEn(data.auto_play_en);
       setSfxEnabled(data.sfx_enabled);
       setSwipeOnly(data.swipe_only ?? false);
-      setOwnedPacks(data.imported_packs);
+      setOwnedPacks(data.imported_packs ?? []);
+      setOwnedPacksLoaded(true);
       setIsAdmin(data.is_admin);
       setIsPremium(data.is_premium ?? false);
       setProfileName(data.full_name);
@@ -1212,12 +1214,6 @@ function StatsContent() {
       </header>
       <main className="min-h-screen bg-slate-50 px-8 pb-8 pt-12">
         <div className="max-w-5xl mx-auto">
-          {cardsLoading && cards.length > 0 && (
-            <div className="mb-4 flex items-center gap-2 text-xs text-slate-500" role="status">
-              <Loader2 size={14} className="animate-spin" />
-              Loading remaining cards in the background…
-            </div>
-          )}
           {cardsLoadError && cards.length > 0 && (
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900" role="alert">
               <span>Some cards are not loaded yet. {cardsLoadError}</span>
@@ -1880,21 +1876,23 @@ function StatsContent() {
             </div>
           </div>
 
-          {/* Starter Packs Section — hidden once every pack has been added, so it's not
-              permanent real estate for users with nothing left to add. */}
-          {starterPacks.some((pack) => !ownedPacks?.includes(pack.id) || packWordsMissing(pack).length > 0) && (
+          {/* Show the collection only for packs the user has not added yet.
+              Owned packs are refreshed by the silent auto-sync effect; inspecting
+              partial card batches here made owned packs flash into view. Wait for
+              the profile response before showing this section at all. */}
+          {ownedPacksLoaded && starterPacks.some((pack) => !ownedPacks.includes(pack.id)) && (
           <div className="mb-10">
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-[10px] font-black text-slate-500 uppercase tracking-widest">
                 {t.starter_collections}
               </h3>
               <span className="text-[10px] font-bold text-slate-300 uppercase tracking-tighter">
-                {starterPacks.length} {t.available}
+                {starterPacks.filter((pack) => !ownedPacks.includes(pack.id)).length} {t.available}
               </span>
             </div>
 
             <div className="flex gap-4 overflow-x-auto pb-6 no-scrollbar -mx-2 px-2">
-              {starterPacks.map((pack) => {
+              {starterPacks.filter((pack) => !ownedPacks.includes(pack.id)).map((pack) => {
                 // Pure ID comparison
                 const isOwned = ownedPacks?.includes(pack.id);
 
