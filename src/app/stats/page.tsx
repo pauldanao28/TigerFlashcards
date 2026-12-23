@@ -30,7 +30,7 @@ import { normalizeEnglish, stripParens, normalizePartOfSpeech } from "@/lib/text
 // mnemonic for.
 const KANJI_RE = /[一-鿿]/;
 
-interface StatsCardsCache { userId: string; cards: FlashcardData[]; deckId: string; fetchedAt?: number; }
+interface StatsCardsCache { userId: string; cards: FlashcardData[]; deckId: string; fetchedAt?: number; nextOffset?: number; hasMore?: boolean; }
 // In-memory — survives in-app navigation back to this tab, but a real page reload
 // (pull-to-refresh, browser refresh, the app being relaunched) wipes it, since that
 // resets the whole JS runtime.
@@ -94,7 +94,12 @@ function StatsContent() {
   const t = translations.en;
   const { isBusy: uploadBusy, setIsBusy: setUploadBusy } = useUploadGuard();
   const { showAlert, showConfirm, showPrompt } = useAppAlert();
-  const [initialCache] = useState(() => user ? ((_statsCardsCache?.userId === user.id ? _statsCardsCache : null) ?? loadPersistedCardsCache(user.id)) : null);
+  const [initialCache] = useState(() => {
+    if (!user) return null;
+    const cache = (_statsCardsCache?.userId === user.id ? _statsCardsCache : null) ?? loadPersistedCardsCache(user.id);
+    // A legacy full-deck cache is not a valid paginated snapshot.
+    return cache && typeof cache.nextOffset === "number" && typeof cache.hasMore === "boolean" ? cache : null;
+  });
   const [cards, setCards] = useState<FlashcardData[]>(() => initialCache?.cards ?? []);
   const [loading, setLoading] = useState(false);
   const [initLoading, setInitLoading] = useState(!initialCache);
@@ -134,7 +139,10 @@ function StatsContent() {
   const [mnemonicLoading, setMnemonicLoading] = useState(false);
   const [mnemonicError, setMnemonicError] = useState<string | null>(null);
   const [showDuplicates, setShowDuplicates] = useState(false);
-  const [displayLimit, setDisplayLimit] = useState(50);
+  const [displayLimit, setDisplayLimit] = useState(30);
+  const [hasMoreCards, setHasMoreCards] = useState(initialCache?.hasMore ?? false);
+  const nextCardsOffsetRef = useRef(initialCache?.nextOffset ?? 0);
+  const fetchingCardsRef = useRef(false);
   const [defaultDeckId, setDefaultDeckId] = useState<string | null>(() => initialCache?.deckId ?? null);
   const [deckTitle, setDeckTitle] = useState("Main Deck");
   const [isEditingTitle, setIsEditingTitle] = useState(false);
@@ -279,6 +287,9 @@ function StatsContent() {
           const cached = (_statsCardsCache?.userId === user.id ? _statsCardsCache : null) ?? loadPersistedCardsCache(user.id);
           if (cached && isCardsSnapshotValid(user.id, cached)) {
             setCards(cached.cards);
+            nextCardsOffsetRef.current = cached.nextOffset ?? 0;
+            setHasMoreCards(cached.hasMore ?? true);
+            setCardsFullyLoaded(!(cached.hasMore ?? true));
             setDefaultDeckId(cached.deckId);
             setInitLoading(false);
           }
@@ -322,11 +333,13 @@ function StatsContent() {
         isCardsSnapshotValid(user.id, cached) &&
         Date.now() - cached.fetchedAt < CARDS_CACHE_FRESH_MS) {
       setCards(cached.cards);
-      setCardsFullyLoaded(true);
+      nextCardsOffsetRef.current = cached.nextOffset ?? 0;
+      setHasMoreCards(cached.hasMore ?? true);
+      setCardsFullyLoaded(!(cached.hasMore ?? true));
       setInitLoading(false);
       return;
     }
-    fetchCards();
+    void fetchCards(false);
   }, [user?.id, defaultDeckId, active, cardsRetryAttempt]);
 
   // Struggling/Explained Today are both written to from Study — often a *separate*
@@ -502,111 +515,87 @@ function StatsContent() {
     }
   };
 
-  const fetchCards = async () => {
-    if (!user || !defaultDeckId) return;
+  // Cards tab is demand-paged: the first 30 links, and another 30 ONLY
+  // when the user presses See more. Never scan the entire deck in the background.
+  const fetchCards = async (append = false) => {
+    if (!user || !defaultDeckId || fetchingCardsRef.current) return;
+    fetchingCardsRef.current = true;
     setCardsLoading(true);
-    setCardsFullyLoaded(false);
     setCardsLoadError(null);
     const userId = user.id;
     const deckId = defaultDeckId;
-    const flattened: FlashcardData[] = [];
-    let firstPainted = false;
+    const offset = append ? nextCardsOffsetRef.current : 0;
     try {
-      // Page the lightweight deck links newest-first, so later pages can never
-      // push older cards above the first visible page. Never fetch all links
-      // before showing the user anything.
-      const LINKS_PAGE = 100;
-      const FIRST_BATCH = 25;
-      const BATCH = 50;
-      let offset = 0;
-      while (true) {
-        const { data: links, error: linksError } = await supabase
-          .from("deck_cards")
-          .select("card_id, added_at")
-          .eq("deck_id", deckId)
-          .order("added_at", { ascending: false })
-          .order("card_id", { ascending: true })
-          .range(offset, offset + LINKS_PAGE - 1)
-          .abortSignal(AbortSignal.timeout(15000));
-        if (linksError) throw linksError;
-        const page = links ?? [];
-
-        for (let from = 0; from < page.length;) {
-          const size = firstPainted ? BATCH : FIRST_BATCH;
-          const batch = page.slice(from, from + size);
-          from += size;
-          const ids = batch.map(link => link.card_id);
-          const [cardRes, scoreRes] = await Promise.all([
-            supabase.from("master_cards")
-              .select("*")
-              .in("id", ids)
-              .abortSignal(AbortSignal.timeout(15000)),
-            supabase.from("user_scores")
-              .select("card_id, scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at")
-              .eq("user_id", userId)
-              .in("card_id", ids)
-              .abortSignal(AbortSignal.timeout(15000)),
-          ]);
-          if (cardRes.error) throw cardRes.error;
-          if (scoreRes.error) throw scoreRes.error;
-          const byScore = new Map((scoreRes.data ?? []).map(score => [score.card_id, score]));
-          const byCard = new Map((cardRes.data ?? []).map(card => [card.id, card]));
-          for (const link of batch) {
-            const card = byCard.get(link.card_id);
-            if (!card) continue;
-            const score = byScore.get(link.card_id);
-            flattened.push({
-              ...card,
-              added_to_deck_at: link.added_at,
-              scores: score?.scores_json || {
-                jp_to_en: { pass: 0, fail: 0, total: 0, percent: 0 },
-                en_to_jp: { pass: 0, fail: 0, total: 0, percent: 0 },
-              },
-              is_priority: score?.is_priority || false,
-              prioritized_at: score?.prioritized_at || null,
-              reflex_time_total_ms: score?.reflex_time_total_ms ?? 0,
-              reflex_attempts: score?.reflex_attempts ?? 0,
-              last_reviewed_at: score?.updated_at ?? null,
-            } as FlashcardData);
-          }
-
-          if (!firstPainted) {
-            // Show the first 25 newest cards as soon as their two small lookups
-            // finish. Later batches stay offscreen until the full list is ready,
-            // preventing visible re-sorting while scrolling.
-            firstPainted = true;
-            setCards([...flattened]);
-            setInitLoading(false);
-          }
-        }
-
-        if (page.length < LINKS_PAGE) break;
-        offset += LINKS_PAGE;
+      const PAGE_SIZE = 30;
+      // Ask for one extra link to learn whether See more is available.
+      const { data: links, error: linksError } = await supabase
+        .from("deck_cards")
+        .select("card_id, added_at")
+        .eq("deck_id", deckId)
+        .order("added_at", { ascending: false })
+        .order("card_id", { ascending: true })
+        .range(offset, offset + PAGE_SIZE)
+        .abortSignal(AbortSignal.timeout(15000));
+      if (linksError) throw linksError;
+      const page = (links ?? []).slice(0, PAGE_SIZE);
+      const more = (links?.length ?? 0) > PAGE_SIZE;
+      const ids = page.map(link => link.card_id);
+      let batch: FlashcardData[] = [];
+      if (ids.length) {
+        const [cardRes, scoreRes] = await Promise.all([
+          supabase.from("master_cards").select("*")
+            .in("id", ids).abortSignal(AbortSignal.timeout(15000)),
+          supabase.from("user_scores")
+            .select("card_id, scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at")
+            .eq("user_id", userId).in("card_id", ids)
+            .abortSignal(AbortSignal.timeout(15000)),
+        ]);
+        if (cardRes.error) throw cardRes.error;
+        if (scoreRes.error) throw scoreRes.error;
+        const byCard = new Map((cardRes.data ?? []).map(card => [card.id, card]));
+        const byScore = new Map((scoreRes.data ?? []).map(score => [score.card_id, score]));
+        batch = page.flatMap(link => {
+          const card = byCard.get(link.card_id);
+          if (!card) return [];
+          const score = byScore.get(link.card_id);
+          return [{
+            ...card,
+            added_to_deck_at: link.added_at,
+            scores: score?.scores_json ?? {
+              jp_to_en: { pass: 0, fail: 0, total: 0, percent: 0 },
+              en_to_jp: { pass: 0, fail: 0, total: 0, percent: 0 },
+            },
+            is_priority: score?.is_priority ?? false,
+            prioritized_at: score?.prioritized_at ?? null,
+            reflex_time_total_ms: score?.reflex_time_total_ms ?? 0,
+            reflex_attempts: score?.reflex_attempts ?? 0,
+            last_reviewed_at: score?.updated_at ?? null,
+          } as FlashcardData];
+        });
       }
-
-      setCards(flattened);
-      setCardsFullyLoaded(true);
+      const previous = append ? cards : [];
+      const next = [...previous, ...batch];
+      nextCardsOffsetRef.current = offset + page.length;
+      setHasMoreCards(more);
+      setCardsFullyLoaded(!more);
+      setCards(next);
       setInitLoading(false);
-      const freshCache: StatsCardsCache = {
-        userId, cards: flattened, deckId, fetchedAt: Date.now(),
+      const cache: StatsCardsCache = {
+        userId, deckId, cards: next, fetchedAt: Date.now(),
+        nextOffset: nextCardsOffsetRef.current, hasMore: more,
       };
-      _statsCardsCache = freshCache;
-      savePersistedCardsCache(freshCache);
+      _statsCardsCache = cache;
+      savePersistedCardsCache(cache);
     } catch (err) {
-      console.error("Cards fast-load failed:", err);
+      console.error("Cards page fetch failed:", err);
       const detail = err && typeof err === "object"
         ? err as { code?: string; message?: string; name?: string }
         : null;
-      // A late timeout should not replace an already usable first page with an
-      // error-only screen; allow retry while keeping the visible cards.
-      setCardsLoadError(
-        detail?.code
-          ? `Cards request failed (${detail.code}): ${detail.message ?? "Unknown error"}`
-          : detail?.name === "AbortError" || detail?.name === "TimeoutError"
-            ? "Background card loading timed out. Retry to finish syncing."
-            : `Cards request failed: ${detail?.message ?? String(err)}`,
-      );
+      setCardsLoadError(detail?.code
+        ? `Cards request failed (${detail.code}): ${detail.message ?? "Unknown error"}`
+        : `Cards request failed: ${detail?.message ?? String(err)}`);
     } finally {
+      fetchingCardsRef.current = false;
       setCardsLoading(false);
       setInitLoading(false);
     }
@@ -1098,7 +1087,7 @@ function StatsContent() {
 
       // 5. Update local state
       setOwnedPacks(updatedPacks);
-      fetchCards();
+      void fetchCards(false);
       if (!opts?.silent) {
         setTriage({ packName: pack.name, cards: uploadedCards.map((c) => ({ id: c.id, japanese: c.japanese, english: c.english })) });
       }
@@ -2606,14 +2595,21 @@ function StatsContent() {
             </table>
           </div>
 
-          {filteredCards.length > displayLimit && (
+          {(hasMoreCards || filteredCards.length > displayLimit) && (
             <div className="mt-8 mb-12 flex justify-center">
               <button
-                onClick={() => setDisplayLimit((prev) => prev + 50)}
-                className="bg-white border border-slate-200 px-8 py-3 rounded-2xl font-bold text-slate-600 hover:bg-slate-50"
+                disabled={cardsLoading}
+                onClick={() => {
+                  if (filteredCards.length > displayLimit) {
+                    setDisplayLimit(prev => prev + 30);
+                  } else {
+                    setDisplayLimit(prev => prev + 30);
+                    void fetchCards(true);
+                  }
+                }}
+                className="bg-white border border-slate-200 px-8 py-3 rounded-2xl font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-60"
               >
-                {t.load_more} ({filteredCards.length - displayLimit}{" "}
-                {t.remaining})
+                {cardsLoading ? "Loading 30 cards…" : "See more (+30 cards)"}
               </button>
             </div>
           )}
