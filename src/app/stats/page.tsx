@@ -580,9 +580,12 @@ function StatsContent() {
       setCardsFullyLoaded(!more);
       setCards(next);
       setInitLoading(false);
+      // Keep only the first page in cache. Reopening Cards always starts with
+      // 30, even if the user previously tapped See more several times.
       const cache: StatsCardsCache = {
-        userId, deckId, cards: next, fetchedAt: Date.now(),
-        nextOffset: nextCardsOffsetRef.current, hasMore: more,
+        userId, deckId, cards: next.slice(0, 30), fetchedAt: Date.now(),
+        nextOffset: Math.min(nextCardsOffsetRef.current, 30),
+        hasMore: more || next.length > 30,
       };
       _statsCardsCache = cache;
       savePersistedCardsCache(cache);
