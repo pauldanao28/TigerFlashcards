@@ -101,6 +101,7 @@ function StatsContent() {
   const [cardsLoadError, setCardsLoadError] = useState<string | null>(null);
   const [cardsRetryAttempt, setCardsRetryAttempt] = useState(0);
   const [cardsLoading, setCardsLoading] = useState(false);
+  const [cardsFullyLoaded, setCardsFullyLoaded] = useState(false);
   const [userBlocklist, setUserBlocklist] = useState<string[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [newBlockWord, setNewBlockWord] = useState("");
@@ -321,6 +322,7 @@ function StatsContent() {
         isCardsSnapshotValid(user.id, cached) &&
         Date.now() - cached.fetchedAt < CARDS_CACHE_FRESH_MS) {
       setCards(cached.cards);
+      setCardsFullyLoaded(true);
       setInitLoading(false);
       return;
     }
@@ -503,6 +505,7 @@ function StatsContent() {
   const fetchCards = async () => {
     if (!user || !defaultDeckId) return;
     setCardsLoading(true);
+    setCardsFullyLoaded(false);
     setCardsLoadError(null);
     const userId = user.id;
     const deckId = defaultDeckId;
@@ -582,6 +585,7 @@ function StatsContent() {
       }
 
       setCards(flattened);
+      setCardsFullyLoaded(true);
       setInitLoading(false);
       const freshCache: StatsCardsCache = {
         userId, cards: flattened, deckId, fetchedAt: Date.now(),
@@ -1112,7 +1116,8 @@ function StatsContent() {
   // word list, so this only ever applies to packs you'd already added.
   const autoSyncedPacksRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (!ownedPacks || cards.length === 0 || starterPacks.length === 0) return;
+    // Do not treat not-yet-downloaded cards as missing pack words.
+    if (!ownedPacksLoaded || !cardsFullyLoaded || cards.length === 0 || starterPacks.length === 0) return;
     for (const pack of starterPacks) {
       if (!ownedPacks.includes(pack.id)) continue;
       if (autoSyncedPacksRef.current.has(pack.id)) continue;
@@ -1121,7 +1126,7 @@ function StatsContent() {
       importPack(pack, { silent: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ownedPacks, cards, starterPacks]);
+  }, [ownedPacks, ownedPacksLoaded, cardsFullyLoaded, cards, starterPacks]);
 
   const submitFeedback = async () => {
     setSubmittingFeedback(true);
