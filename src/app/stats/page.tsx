@@ -285,7 +285,7 @@ function StatsContent() {
           // below once defaultDeckId is set — on purpose, to revalidate this snapshot in
           // the background rather than trusting it for the rest of the session.
           const cached = (_statsCardsCache?.userId === user.id ? _statsCardsCache : null) ?? loadPersistedCardsCache(user.id);
-          if (cached && isCardsSnapshotValid(user.id, cached)) {
+          if (cached && typeof cached.nextOffset === "number" && typeof cached.hasMore === "boolean" && isCardsSnapshotValid(user.id, cached)) {
             setCards(cached.cards);
             nextCardsOffsetRef.current = cached.nextOffset ?? 0;
             setHasMoreCards(cached.hasMore ?? true);
@@ -306,7 +306,7 @@ function StatsContent() {
           // Nothing to wait for (no deck → fetchCards never runs) — reveal now. Otherwise
           // leave the gate to fetchCards's own first-page handler, so the page doesn't
           // show every stat at zero before the real numbers land.
-          if ((!cached || !isCardsSnapshotValid(user.id, cached)) && !deckId) setInitLoading(false);
+          if ((!cached || typeof cached.nextOffset !== "number" || !isCardsSnapshotValid(user.id, cached)) && !deckId) setInitLoading(false);
         } catch (error) {
           console.error("Error loading stats:", error);
           const detail = error && typeof error === "object"
@@ -329,7 +329,7 @@ function StatsContent() {
     // Only skip when the Cards-specific snapshot is recent and belongs to this
     // exact user/deck. A missing timestamp always triggers revalidation.
     const cached = (_statsCardsCache?.userId === user.id ? _statsCardsCache : null) ?? loadPersistedCardsCache(user.id);
-    if (cached?.deckId === defaultDeckId && cached.fetchedAt &&
+    if (cached?.deckId === defaultDeckId && typeof cached.nextOffset === "number" && typeof cached.hasMore === "boolean" && cached.fetchedAt &&
         isCardsSnapshotValid(user.id, cached) &&
         Date.now() - cached.fetchedAt < CARDS_CACHE_FRESH_MS) {
       setCards(cached.cards);
@@ -2222,7 +2222,7 @@ function StatsContent() {
                   value={searchQuery}
                   onChange={(e) => {
                     setSearchQuery(e.target.value);
-                    setDisplayLimit(20);
+                    setDisplayLimit(30);
                   }}
                 />
               </div>
@@ -2247,18 +2247,18 @@ function StatsContent() {
                 onClose={() => setShowFilterMenu(false)}
                 cards={cards}
                 reviewWeek={reviewWeek}
-                onReviewWeekChange={value => { setReviewDateAnchor(Date.now()); setReviewWeek(value); setDisplayLimit(20); }}
+                onReviewWeekChange={value => { setReviewDateAnchor(Date.now()); setReviewWeek(value); setDisplayLimit(30); }}
                 jlptFilters={jlptFilters}
-                onJlptChange={values => { setJlptFilters(values); setDisplayLimit(20); }}
+                onJlptChange={values => { setJlptFilters(values); setDisplayLimit(30); }}
                 posFilters={posFilters}
-                onPosChange={values => { setPosFilters(values); setDisplayLimit(20); }}
+                onPosChange={values => { setPosFilters(values); setDisplayLimit(30); }}
                 cardType={cardTypeFilter}
-                onCardTypeChange={value => { setCardTypeFilter(value); setDisplayLimit(20); }}
+                onCardTypeChange={value => { setCardTypeFilter(value); setDisplayLimit(30); }}
                 situationFilters={situationFilters}
-                onSituationChange={values => { setSituationFilters(values); setDisplayLimit(20); }}
+                onSituationChange={values => { setSituationFilters(values); setDisplayLimit(30); }}
                 availableTags={availableTags}
                 progressFilter={quickFilter}
-                onProgressChange={value => { setQuickFilter(value); setDisplayLimit(20); }}
+                onProgressChange={value => { setQuickFilter(value); setDisplayLimit(30); }}
                 matchingCount={filteredCards.length}
                 onReset={() => {
                   setJlptFilters([]);
@@ -2267,7 +2267,7 @@ function StatsContent() {
                   setSituationFilters([]);
                   setReviewWeek(null);
                   setQuickFilter("none");
-                  setDisplayLimit(20);
+                  setDisplayLimit(30);
                 }}
               />
             )}
@@ -2595,7 +2595,14 @@ function StatsContent() {
             </table>
           </div>
 
-          {(hasMoreCards || filteredCards.length > displayLimit) && (
+          {hasMoreCards && (searchQuery.trim() || quickFilter !== "none" ||
+            cardTypeFilter !== "all" || situationFilters.length > 0 ||
+            jlptFilters.length > 0 || posFilters.length > 0 || reviewWeek !== null) && (
+            <p className="mt-4 text-center text-xs text-slate-500">
+              Search and filters currently cover the cards you've loaded. Tap See more to include more.
+            </p>
+          )}
+                    {(hasMoreCards || filteredCards.length > displayLimit) && (
             <div className="mt-8 mb-12 flex justify-center">
               <button
                 disabled={cardsLoading}
