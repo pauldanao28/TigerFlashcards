@@ -118,6 +118,13 @@ function StatsContent() {
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [cardsSearchVersion, setCardsSearchVersion] = useState(0);
+  const [progressCounts, setProgressCounts] = useState<{ mastered: number; weakWords: number } | null>(null);
+  const [progressCards, setProgressCards] = useState<FlashcardData[]>([]);
+  const [progressLoading, setProgressLoading] = useState(false);
+  const [progressError, setProgressError] = useState<string | null>(null);
+  const [progressVersion, setProgressVersion] = useState(0);
+  const [progressOffset, setProgressOffset] = useState(0);
+  const [progressHasMore, setProgressHasMore] = useState(false);
   const [quickFilter, setQuickFilter] = useState<"none" | "slowReflex" | "recentlyReviewed" | "weakWords" | "favorites" | "mastered">("none");
   // Full-size Study-style filter sheet opened from the compact search-bar button.
   const [showFilterMenu, setShowFilterMenu] = useState(false);
@@ -813,6 +820,135 @@ function StatsContent() {
     return ids;
   }, [cards]);
 
+  // A single lightweight aggregate counts every score row in this user's deck.
+  // Refresh only when opening Cards or after a successful add / change.
+  useEffect(() => {
+    if (!user?.id || !defaultDeckId || !active) return;
+    let cancelled = false;
+    void (async () => {
+      const { data, error } = await supabase.rpc("get_cards_progress_counts", {
+        p_deck_id: defaultDeckId,
+      }).abortSignal(AbortSignal.timeout(15000));
+      if (cancelled) return;
+      if (error) {
+        console.warn("Progress counts unavailable:", error.message);
+        setProgressCounts(null);
+      } else {
+        setProgressCounts({
+          mastered: Number(data?.mastered ?? 0),
+          weakWords: Number(data?.weakWords ?? 0),
+        });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [user?.id, defaultDeckId, active, progressVersion]);
+
+  // Resolve progress selection from the entire deck only when tapped, in pages
+  // of 30. The ordinary 30-card browsing cache is unaffected.
+  useEffect(() => {
+    if (!user?.id || !defaultDeckId || !active ||
+        (quickFilter !== "mastered" && quickFilter !== "weakWords")) {
+      setProgressCards([]);
+      setProgressOffset(0);
+      setProgressHasMore(false);
+      setProgressError(null);
+      return;
+    }
+    let cancelled = false;
+    setProgressCards([]);
+    setProgressOffset(0);
+    setProgressHasMore(false);
+    setProgressLoading(true);
+    setProgressError(null);
+    const load = async () => {
+      try {
+        const { data, error } = await supabase.rpc("get_cards_progress_ids", {
+          p_deck_id: defaultDeckId, p_filter: quickFilter,
+          p_offset: 0, p_limit: 30,
+        }).abortSignal(AbortSignal.timeout(15000));
+        if (error) throw error;
+        const ids = (data ?? []).map((r: { card_id: string }) => r.card_id);
+        const next = await hydrateProgressCardIds(ids);
+        if (cancelled) return;
+        setProgressCards(next);
+        setProgressOffset(ids.length);
+        const count = progressCounts?.[quickFilter];
+        setProgressHasMore(count != null ? ids.length < count : ids.length === 30);
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Progress load failed:", error);
+          setProgressError("Could not load this progress group. Please retry.");
+        }
+      } finally {
+        if (!cancelled) setProgressLoading(false);
+      }
+    };
+    void load();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, defaultDeckId, active, quickFilter, progressVersion]);
+
+  async function hydrateProgressCardIds(ids: string[]): Promise<FlashcardData[]> {
+    if (!user || !defaultDeckId || !ids.length) return [];
+    const [cardRes, scoreRes, linkRes] = await Promise.all([
+      supabase.from("master_cards").select("*").in("id", ids).abortSignal(AbortSignal.timeout(15000)),
+      supabase.from("user_scores")
+        .select("card_id, scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at")
+        .eq("user_id", user.id).in("card_id", ids).abortSignal(AbortSignal.timeout(15000)),
+      supabase.from("deck_cards").select("card_id, added_at")
+        .eq("deck_id", defaultDeckId).in("card_id", ids).abortSignal(AbortSignal.timeout(15000)),
+    ]);
+    if (cardRes.error) throw cardRes.error;
+    if (scoreRes.error) throw scoreRes.error;
+    if (linkRes.error) throw linkRes.error;
+    const byCard = new Map((cardRes.data ?? []).map(r => [r.id, r]));
+    const byScore = new Map((scoreRes.data ?? []).map(r => [r.card_id, r]));
+    const byLink = new Map((linkRes.data ?? []).map(r => [r.card_id, r.added_at]));
+    return ids.flatMap(id => {
+      const card = byCard.get(id);
+      if (!card) return [];
+      const score = byScore.get(id);
+      return [{
+        ...card, added_to_deck_at: byLink.get(id) ?? null,
+        scores: score?.scores_json ?? {
+          jp_to_en: { pass: 0, fail: 0, total: 0, percent: 0 },
+          en_to_jp: { pass: 0, fail: 0, total: 0, percent: 0 },
+        },
+        is_priority: score?.is_priority ?? false,
+        prioritized_at: score?.prioritized_at ?? null,
+        reflex_time_total_ms: score?.reflex_time_total_ms ?? 0,
+        reflex_attempts: score?.reflex_attempts ?? 0,
+        last_reviewed_at: score?.updated_at ?? null,
+      } as FlashcardData];
+    });
+  }
+
+  const fetchMoreProgressCards = async () => {
+    if (!user || !defaultDeckId || progressLoading || !progressHasMore ||
+        (quickFilter !== "mastered" && quickFilter !== "weakWords")) return;
+    setProgressLoading(true);
+    setProgressError(null);
+    try {
+      const { data, error } = await supabase.rpc("get_cards_progress_ids", {
+        p_deck_id: defaultDeckId, p_filter: quickFilter,
+        p_offset: progressOffset, p_limit: 30,
+      }).abortSignal(AbortSignal.timeout(15000));
+      if (error) throw error;
+      const ids = (data ?? []).map((r: { card_id: string }) => r.card_id);
+      const next = await hydrateProgressCardIds(ids);
+      setProgressCards(prev => [...prev, ...next]);
+      const offset = progressOffset + ids.length;
+      setProgressOffset(offset);
+      const count = progressCounts?.[quickFilter];
+      setProgressHasMore(count != null ? offset < count : ids.length === 30);
+    } catch (error) {
+      console.error("More progress cards failed:", error);
+      setProgressError("Could not load more cards. Please retry.");
+    } finally {
+      setProgressLoading(false);
+    }
+  };
+
   const deferredSearch = useDeferredValue(searchQuery.trim());
   // Search the user's ENTIRE deck without fetching it to the browser.
   // This runs only when there is a query, never during initial Cards loading.
@@ -887,7 +1023,8 @@ function StatsContent() {
   }, []);
   const filteredCards = useMemo(() => {
     const query = deferredSearch.toLowerCase();
-    let list = (query ? (searchResults ?? []) : cards).filter(
+    const fullDeckProgress = !query && (quickFilter === "mastered" || quickFilter === "weakWords");
+    let list = (query ? (searchResults ?? []) : fullDeckProgress ? progressCards : cards).filter(
       (card) =>
         (card.japanese ?? "").toLowerCase().includes(query) ||
         (card.reading ?? "").toLowerCase().includes(query) ||
@@ -909,9 +1046,9 @@ function StatsContent() {
     }
     if (quickFilter === "slowReflex") list = list.filter((c) => slowReflexIds.has(c.id));
     if (quickFilter === "recentlyReviewed") list = list.filter((c) => recentlyReviewedIds.has(c.id));
-    if (quickFilter === "weakWords") list = list.filter((c) => weakWordsIds.has(c.id));
+    if (quickFilter === "weakWords" && !fullDeckProgress) list = list.filter((c) => weakWordsIds.has(c.id));
     if (quickFilter === "favorites") list = list.filter((c) => favoritesIds.has(c.id));
-    if (quickFilter === "mastered") list = list.filter((c) => masteredIds.has(c.id));
+    if (quickFilter === "mastered" && !fullDeckProgress) list = list.filter((c) => masteredIds.has(c.id));
 
     return list.sort((a, b) => {
       if (quickFilter === "slowReflex") {
@@ -933,7 +1070,7 @@ function StatsContent() {
       const dateB = new Date(b.added_to_deck_at ?? 0).getTime();
       return dateB - dateA;
     });
-  }, [cards, searchResults, deferredSearch, quickFilter, cardTypeFilter, situationFilters, jlptFilters, posFilters, reviewWeek, reviewDateAnchor, slowReflexIds, recentlyReviewedIds, weakWordsIds, favoritesIds, masteredIds]);
+  }, [cards, progressCards, searchResults, deferredSearch, quickFilter, cardTypeFilter, situationFilters, jlptFilters, posFilters, reviewWeek, reviewDateAnchor, slowReflexIds, recentlyReviewedIds, weakWordsIds, favoritesIds, masteredIds]);
 
   const visibleCards = useMemo(() => filteredCards.slice(0, displayLimit), [filteredCards, displayLimit]);
 
@@ -2329,7 +2466,8 @@ function StatsContent() {
                 availableTags={availableTags}
                 progressFilter={quickFilter}
                 onProgressChange={value => { setQuickFilter(value); setDisplayLimit(30); }}
-                matchingCount={filteredCards.length}
+                progressCounts={progressCounts}
+                matchingCount={quickFilter === "mastered" ? progressCounts?.mastered ?? filteredCards.length : quickFilter === "weakWords" ? progressCounts?.weakWords ?? filteredCards.length : filteredCards.length}
                 onReset={() => {
                   setJlptFilters([]);
                   setPosFilters([]);
@@ -2343,6 +2481,8 @@ function StatsContent() {
             )}
           </div>
 
+          {progressLoading && <p className="my-2 text-xs text-slate-500">Loading selected progress cards…</p>}
+          {progressError && <p className="my-2 text-xs text-amber-700">{progressError}</p>}
           {searchBusy && <p className="my-2 text-xs text-slate-500">Searching all cards…</p>}
           {searchError && <p className="my-2 text-xs text-amber-700">{searchError}</p>}
           {searchQuery.trim() && !searchBusy && !searchError && searchResults && searchResults.length === 30 && <p className="my-2 text-xs text-slate-500">Showing the first 30 matches.</p>}
@@ -2668,19 +2808,22 @@ function StatsContent() {
             </table>
           </div>
 
-          {!searchQuery.trim() && hasMoreCards && (quickFilter !== "none" ||
+          {!searchQuery.trim() && hasMoreCards && quickFilter !== "mastered" && quickFilter !== "weakWords" && (quickFilter !== "none" ||
             cardTypeFilter !== "all" || situationFilters.length > 0 ||
             jlptFilters.length > 0 || posFilters.length > 0 || reviewWeek !== null) && (
             <p className="mt-4 text-center text-xs text-slate-500">
               Filters currently cover your loaded cards. Search looks across the full deck.
             </p>
           )}
-                    {!searchQuery.trim() && (hasMoreCards || filteredCards.length > displayLimit) && (
+                    {!searchQuery.trim() && ((quickFilter === "mastered" || quickFilter === "weakWords") ? progressHasMore : (hasMoreCards || filteredCards.length > displayLimit)) && (
             <div className="mt-8 mb-12 flex justify-center">
               <button
-                disabled={cardsLoading}
+                disabled={cardsLoading || progressLoading}
                 onClick={() => {
-                  if (filteredCards.length > displayLimit) {
+                  if (quickFilter === "mastered" || quickFilter === "weakWords") {
+                    setDisplayLimit(prev => prev + 30);
+                    void fetchMoreProgressCards();
+                  } else if (filteredCards.length > displayLimit) {
                     setDisplayLimit(prev => prev + 30);
                   } else {
                     setDisplayLimit(prev => prev + 30);
@@ -2689,7 +2832,7 @@ function StatsContent() {
                 }}
                 className="bg-white border border-slate-200 px-8 py-3 rounded-2xl font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-60"
               >
-                {cardsLoading ? "Loading 30 cards…" : "See more (+30 cards)"}
+                {cardsLoading || progressLoading ? "Loading 30 cards…" : "See more (+30 cards)"}
               </button>
             </div>
           )}
@@ -2725,6 +2868,7 @@ function StatsContent() {
               }
               setDisplayLimit(30);
               setCardsSearchVersion(v => v + 1);
+              setProgressVersion(v => v + 1);
               void fetchCards(false);
             }}
             onQueueCountChange={setPendingWordCount}
