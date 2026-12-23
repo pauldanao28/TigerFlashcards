@@ -60,6 +60,27 @@ export default function AddWordsSheet({
   const [addSheetTab, setAddSheetTab] = useState<"word" | "paste" | "queue">(initialTab);
   const [pendingWords, setPendingWords] = useState<string[]>([]);
   const [wordListText, setWordListText] = useState("");
+  const [visibleViewport, setVisibleViewport] = useState<{ top: number; height: number } | null>(null);
+
+  // Android Chrome / PWA keyboards often overlay fixed bottom sheets instead of
+  // resizing the layout viewport. Follow the visual viewport so the footer stays
+  // immediately ABOVE the keyboard rather than underneath it.
+  useEffect(() => {
+    if (!open) { setVisibleViewport(null); return; }
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const update = () => setVisibleViewport({
+      top: viewport.offsetTop,
+      height: viewport.height,
+    });
+    update();
+    viewport.addEventListener("resize", update);
+    viewport.addEventListener("scroll", update);
+    return () => {
+      viewport.removeEventListener("resize", update);
+      viewport.removeEventListener("scroll", update);
+    };
+  }, [open]);
 
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -149,7 +170,13 @@ export default function AddWordsSheet({
   return (
     <>
       {open && (
-        <div className="fixed inset-0 z-[250] flex flex-col justify-end">
+        <div
+          className="fixed inset-x-0 top-0 z-[250] flex flex-col justify-end"
+          style={{
+            height: visibleViewport?.height ?? "100dvh",
+            transform: `translateY(${visibleViewport?.top ?? 0}px)`,
+          }}
+        >
           <motion.div
             initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
             transition={{ duration: 0.28, ease: "easeOut" }}
@@ -159,7 +186,7 @@ export default function AddWordsSheet({
           <motion.div
             initial={{ y: "100%" }} animate={{ y: 0 }} exit={{ y: "100%" }}
             transition={{ duration: 0.38, ease: [0.32, 0.72, 0, 1] }}
-            className="relative bg-white rounded-t-[2rem] shadow-2xl flex flex-col max-h-[85dvh]"
+            className="relative bg-white rounded-t-[2rem] shadow-2xl flex flex-col max-h-[90%] min-h-0"
           >
             <div className="flex justify-center pt-3 pb-1">
               <div className="w-10 h-1 bg-slate-200 rounded-full" />
@@ -190,7 +217,7 @@ export default function AddWordsSheet({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-5">
+            <div className="flex-1 min-h-0 overflow-y-auto p-5">
               <div className="mb-3 flex justify-end">
                 <CustomSelect compact label="Import type" value={importType}
                   onChange={value => setImportType(value as ImportMode)}
@@ -231,13 +258,6 @@ export default function AddWordsSheet({
                       </div>
                     </div>
                   </div>
-                  <button
-                    onClick={() => { if (!input.trim()) return; void importCards(input.split("\n").filter((l) => l.trim()), "word"); }}
-                    disabled={loading || importBusy || !input.trim()}
-                    className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black text-sm uppercase tracking-widest hover:bg-indigo-700 transition-all active:scale-[0.98] disabled:opacity-40 flex items-center justify-center gap-2 shadow-lg shadow-indigo-200"
-                  >
-                    {loading || importBusy ? <><Loader2 size={16} className="animate-spin" /> Adding…</> : <><Plus size={16} /> Add to Deck</>}
-                  </button>
                   <p className="text-center text-[10px] text-slate-400 font-bold">AI generates readings, natural meanings and usage notes. A summary appears after adding.</p>
                 </div>
               )}
@@ -268,13 +288,6 @@ export default function AddWordsSheet({
                       className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm text-slate-800 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 transition-all resize-none font-mono leading-relaxed"
                       placeholder={importType === "vocabulary" ? "食べる\n勉強\n彼女" : "そういうことか！\n今向かってる\nちょっと遅れる"}
                     />
-                    <button
-                      onClick={() => void importCards(lines, "paste")}
-                      disabled={loading || importBusy || !batchInput.trim()}
-                      className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black text-sm uppercase tracking-widest hover:bg-indigo-700 transition-all active:scale-[0.98] disabled:opacity-40 flex items-center justify-center gap-2 shadow-lg shadow-indigo-200"
-                    >
-                      {loading || importBusy ? <><Loader2 size={16} className="animate-spin" /> Adding…</> : <><Plus size={16} /> Add {lines.length || ""} to Deck</>}
-                    </button>
                     <p className="text-center text-[10px] text-slate-400 font-bold">
                       Have lyrics or a story? Paste it in Practice → Reader to pick out the words you don&apos;t have yet. Expressions entered as phrases stay intact.
                     </p>
@@ -296,15 +309,30 @@ export default function AddWordsSheet({
                     className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm text-slate-800 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 transition-all resize-none font-mono leading-relaxed"
                     placeholder={"食べる\n勉強\n彼女\n…"}
                   />
-                  <button
-                    onClick={() => void importCards(wordListText.split("\n").map((w) => w.trim()).filter(Boolean), "queue")}
-                    disabled={loading || importBusy || !wordListText.trim()}
-                    className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black text-sm uppercase tracking-widest hover:bg-indigo-700 transition-all active:scale-[0.98] disabled:opacity-40 flex items-center justify-center gap-2 shadow-lg shadow-indigo-200"
-                  >
-                    {loading || importBusy ? <><Loader2 size={16} className="animate-spin" /> Adding…</> : <><Plus size={16} /> Add Queue to Deck</>}
-                  </button>
                 </div>
               )}
+            </div>
+            {/* This footer is outside the scrolling fields. The sheet itself
+                follows visualViewport, so Add remains tappable with the IME up. */}
+            <div className="shrink-0 border-t border-slate-100 bg-white px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+              <button
+                type="button"
+                onClick={() => {
+                  if (addSheetTab === "word") {
+                    void importCards(input.split("\n").filter(w => w.trim()), "word");
+                  } else if (addSheetTab === "paste") {
+                    void importCards(batchInput.split("\n").map(w => w.trim()).filter(Boolean), "paste");
+                  } else {
+                    void importCards(wordListText.split("\n").map(w => w.trim()).filter(Boolean), "queue");
+                  }
+                }}
+                disabled={loading || importBusy || !(addSheetTab === "word" ? input.trim() : addSheetTab === "paste" ? batchInput.trim() : wordListText.trim())}
+                className="w-full min-h-12 py-3 bg-indigo-600 text-white rounded-2xl font-black text-sm uppercase tracking-widest active:scale-[0.98] disabled:opacity-40 flex items-center justify-center gap-2 shadow-sm"
+              >
+                {loading || importBusy
+                  ? <><Loader2 size={16} className="animate-spin" /> Adding…</>
+                  : <><Plus size={16} /> {addSheetTab === "queue" ? "Add Queue to Deck" : addSheetTab === "paste" ? "Add to Deck" : "Add to Deck"}</>}
+              </button>
             </div>
           </motion.div>
         </div>
