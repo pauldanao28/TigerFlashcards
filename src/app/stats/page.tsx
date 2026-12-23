@@ -500,78 +500,85 @@ function StatsContent() {
 
   const fetchCards = async () => {
     if (!user || !defaultDeckId) return;
-
     setCardsLoading(true);
     setCardsLoadError(null);
     const userId = user.id;
     const deckId = defaultDeckId;
     const flattened: FlashcardData[] = [];
+    let firstPainted = false;
     try {
-      // First page the tiny deck_cards link rows. The old query embedded
-      // deck_cards + user_scores into master_cards with select("*"), which
-      // repeatedly timed out even when limited to 500 cards.
-      const LINKS_PAGE = 500;
-      const links: { card_id: string; added_at: string | null }[] = [];
-      for (let from = 0; ; from += LINKS_PAGE) {
-        const { data, error } = await supabase
+      // Page the lightweight deck links newest-first, so later pages can never
+      // push older cards above the first visible page. Never fetch all links
+      // before showing the user anything.
+      const LINKS_PAGE = 100;
+      const FIRST_BATCH = 25;
+      const BATCH = 50;
+      let offset = 0;
+      while (true) {
+        const { data: links, error: linksError } = await supabase
           .from("deck_cards")
           .select("card_id, added_at")
           .eq("deck_id", deckId)
+          .order("added_at", { ascending: false })
           .order("card_id", { ascending: true })
-          .range(from, from + LINKS_PAGE - 1)
-          .abortSignal(AbortSignal.timeout(20000));
-        if (error) throw error;
-        links.push(...(data ?? []));
-        if (!data || data.length < LINKS_PAGE) break;
-      }
+          .range(offset, offset + LINKS_PAGE - 1)
+          .abortSignal(AbortSignal.timeout(15000));
+        if (linksError) throw linksError;
+        const page = links ?? [];
 
-      // Fetch a small batch of cards + ONLY this user's score rows. No
-      // relational inner join or full-deck JSON aggregation in PostgREST.
-      // Render the first batch straight away so a slow later batch does not
-      // leave the entire Cards tab stuck on the loading screen.
-      const BATCH = 100;
-      for (let from = 0; from < links.length; from += BATCH) {
-        const batch = links.slice(from, from + BATCH);
-        const ids = batch.map(link => link.card_id);
-        const [cardRes, scoreRes] = await Promise.all([
-          supabase.from("master_cards")
-            .select("*")
-            .in("id", ids)
-            .abortSignal(AbortSignal.timeout(20000)),
-          supabase.from("user_scores")
-            .select("card_id, scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at")
-            .eq("user_id", userId)
-            .in("card_id", ids)
-            .abortSignal(AbortSignal.timeout(20000)),
-        ]);
-        if (cardRes.error) throw cardRes.error;
-        if (scoreRes.error) throw scoreRes.error;
-        const byScore = new Map((scoreRes.data ?? []).map(score => [score.card_id, score]));
-        const byCard = new Map((cardRes.data ?? []).map(card => [card.id, card]));
-        for (const link of batch) {
-          const card = byCard.get(link.card_id);
-          if (!card) continue;
-          const score = byScore.get(link.card_id);
-          flattened.push({
-            ...card,
-            added_to_deck_at: link.added_at,
-            scores: score?.scores_json || {
-              jp_to_en: { pass: 0, fail: 0, total: 0, percent: 0 },
-              en_to_jp: { pass: 0, fail: 0, total: 0, percent: 0 },
-            },
-            is_priority: score?.is_priority || false,
-            prioritized_at: score?.prioritized_at || null,
-            reflex_time_total_ms: score?.reflex_time_total_ms ?? 0,
-            reflex_attempts: score?.reflex_attempts ?? 0,
-            last_reviewed_at: score?.updated_at ?? null,
-          } as FlashcardData);
+        for (let from = 0; from < page.length;) {
+          const size = firstPainted ? BATCH : FIRST_BATCH;
+          const batch = page.slice(from, from + size);
+          from += size;
+          const ids = batch.map(link => link.card_id);
+          const [cardRes, scoreRes] = await Promise.all([
+            supabase.from("master_cards")
+              .select("*")
+              .in("id", ids)
+              .abortSignal(AbortSignal.timeout(15000)),
+            supabase.from("user_scores")
+              .select("card_id, scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at")
+              .eq("user_id", userId)
+              .in("card_id", ids)
+              .abortSignal(AbortSignal.timeout(15000)),
+          ]);
+          if (cardRes.error) throw cardRes.error;
+          if (scoreRes.error) throw scoreRes.error;
+          const byScore = new Map((scoreRes.data ?? []).map(score => [score.card_id, score]));
+          const byCard = new Map((cardRes.data ?? []).map(card => [card.id, card]));
+          for (const link of batch) {
+            const card = byCard.get(link.card_id);
+            if (!card) continue;
+            const score = byScore.get(link.card_id);
+            flattened.push({
+              ...card,
+              added_to_deck_at: link.added_at,
+              scores: score?.scores_json || {
+                jp_to_en: { pass: 0, fail: 0, total: 0, percent: 0 },
+                en_to_jp: { pass: 0, fail: 0, total: 0, percent: 0 },
+              },
+              is_priority: score?.is_priority || false,
+              prioritized_at: score?.prioritized_at || null,
+              reflex_time_total_ms: score?.reflex_time_total_ms ?? 0,
+              reflex_attempts: score?.reflex_attempts ?? 0,
+              last_reviewed_at: score?.updated_at ?? null,
+            } as FlashcardData);
+          }
+
+          if (!firstPainted) {
+            // Show the first 25 newest cards as soon as their two small lookups
+            // finish. Later batches stay offscreen until the full list is ready,
+            // preventing visible re-sorting while scrolling.
+            firstPainted = true;
+            setCards([...flattened]);
+            setInitLoading(false);
+          }
         }
-        // Assemble the dataset off-screen. Publishing each partial batch makes
-        // the client-side filtered/sorted list reorder visibly on every response.
-        // Keep the existing cached list (if any) stable until all pages arrive.
+
+        if (page.length < LINKS_PAGE) break;
+        offset += LINKS_PAGE;
       }
 
-      // Publish the complete snapshot once; sorting/filtering now run only once.
       setCards(flattened);
       setInitLoading(false);
       const freshCache: StatsCardsCache = {
@@ -580,15 +587,17 @@ function StatsContent() {
       _statsCardsCache = freshCache;
       savePersistedCardsCache(freshCache);
     } catch (err) {
-      console.error("Cards batch fetch failed:", err);
+      console.error("Cards fast-load failed:", err);
       const detail = err && typeof err === "object"
         ? err as { code?: string; message?: string; name?: string }
         : null;
+      // A late timeout should not replace an already usable first page with an
+      // error-only screen; allow retry while keeping the visible cards.
       setCardsLoadError(
         detail?.code
           ? `Cards request failed (${detail.code}): ${detail.message ?? "Unknown error"}`
           : detail?.name === "AbortError" || detail?.name === "TimeoutError"
-            ? "Card loading timed out. Try Retry to resume."
+            ? "Background card loading timed out. Retry to finish syncing."
             : `Cards request failed: ${detail?.message ?? String(err)}`,
       );
     } finally {
