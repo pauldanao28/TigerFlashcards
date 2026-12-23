@@ -28,6 +28,7 @@ interface Props {
   progressFilter: CardsProgressFilter;
   onProgressChange: (value: CardsProgressFilter) => void;
   matchingCount: number;
+  progressCounts?: { mastered: number; weakWords: number } | null;
   onReset: () => void;
 }
 
@@ -57,7 +58,7 @@ const PROGRESS = [
 export default function CardsFilterModal({
   onClose, cards, reviewWeek, onReviewWeekChange, jlptFilters, onJlptChange, posFilters, onPosChange,
   cardType, onCardTypeChange, situationFilters, onSituationChange, availableTags,
-  progressFilter, onProgressChange, matchingCount, onReset,
+  progressFilter, onProgressChange, matchingCount, progressCounts, onReset,
 }: Props) {
   useEffect(() => {
     const priorOverflow = document.body.style.overflow;
@@ -226,7 +227,7 @@ export default function CardsFilterModal({
               {([["none", "All"], ...PROGRESS] as const).map(([value, label]) => (
                 <button type="button" key={value} aria-pressed={progressFilter === value}
                   className={chip(progressFilter === value)}
-                  onClick={() => onProgressChange(value)}>{label}</button>
+                  onClick={() => onProgressChange(value)}>{label}{value === "mastered" ? ` · ${progressCounts?.mastered ?? "—"}` : value === "weakWords" ? ` · ${progressCounts?.weakWords ?? "—"}` : ""}</button>
               ))}
             </div>
           </section>
