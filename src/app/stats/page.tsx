@@ -889,9 +889,9 @@ function StatsContent() {
     const query = deferredSearch.toLowerCase();
     let list = (query ? (searchResults ?? []) : cards).filter(
       (card) =>
-        card.japanese.toLowerCase().includes(query) ||
-        card.reading.toLowerCase().includes(query) ||
-        card.english.toLowerCase().includes(query),
+        (card.japanese ?? "").toLowerCase().includes(query) ||
+        (card.reading ?? "").toLowerCase().includes(query) ||
+        (card.english ?? "").toLowerCase().includes(query),
     );
     list = list.filter(c => cardMatchesMetadata(c, cardTypeFilter, situationFilters));
     if (jlptFilters.length) list = list.filter(c => c.jlpt_level && jlptFilters.includes(c.jlpt_level));
