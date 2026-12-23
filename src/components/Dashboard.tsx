@@ -1,5 +1,4 @@
 "use client";
-import LoadingScreen from "@/components/LoadingScreen";
 import { useState, useEffect, useRef, useCallback } from "react";
 import { usePathname } from "next/navigation";
 import { motion, AnimatePresence, useAnimationControls } from "framer-motion";
@@ -584,7 +583,31 @@ export default function Dashboard() {
 
   if (!data) {
     if (loadFailed) return <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4 px-6 text-center"><p className="font-bold text-slate-800">Unable to load your profile.</p><p className="text-sm text-slate-500">Check your connection and try again.</p><button className="rounded-xl bg-indigo-600 px-6 py-3 font-bold text-white" onClick={() => setLoadAttempt(n => n + 1)}>Retry</button></div>;
-    return <LoadingScreen />;
+    // Cold starts need a useful shell, not another full-screen loading screen.
+    // Keep all counters hidden until get_dashboard_data returns authoritative data.
+    return (
+      <div className="min-h-screen bg-slate-50 pb-28 md:pb-8" role="status" aria-label="Loading dashboard">
+        <div className="bg-white border-b border-slate-100 px-5 md:px-0 pt-14 md:pt-8 pb-6">
+          <div className="max-w-2xl mx-auto md:px-4">
+            <p className="text-[10px] font-black uppercase tracking-widest text-slate-500">Your profile</p>
+            <h1 className="text-3xl font-black text-slate-800 italic uppercase tracking-tighter mt-1">
+              {user?.user_metadata?.full_name || "FlashKado"} 👋
+            </h1>
+            <div className="mt-3 h-5 w-44 rounded-full bg-slate-100 animate-pulse" />
+            <div className="mt-5 h-20 rounded-2xl bg-slate-100 animate-pulse" />
+          </div>
+        </div>
+        <div className="max-w-2xl mx-auto px-4 pt-5 space-y-4 animate-pulse">
+          <div className="h-16 bg-white rounded-2xl border border-slate-100" />
+          <div className="h-4 w-24 bg-slate-200 rounded-full" />
+          <div className="grid grid-cols-2 gap-3">
+            {[0, 1, 2, 3].map(item => (
+              <div key={item} className="h-36 bg-white rounded-2xl border border-slate-100" />
+            ))}
+          </div>
+        </div>
+      </div>
+    );
   }
 
   const { name, streak, max_streak, daily_count, mastered_today, still_learning } = data;
