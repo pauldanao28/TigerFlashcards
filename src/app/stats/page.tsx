@@ -114,6 +114,10 @@ function StatsContent() {
   const [autoPlayEn, setAutoPlayEn] = useState(false);
   const [maxStreak, setMaxStreak] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<FlashcardData[] | null>(null);
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [cardsSearchVersion, setCardsSearchVersion] = useState(0);
   const [quickFilter, setQuickFilter] = useState<"none" | "slowReflex" | "recentlyReviewed" | "weakWords" | "favorites" | "mastered">("none");
   // Full-size Study-style filter sheet opened from the compact search-bar button.
   const [showFilterMenu, setShowFilterMenu] = useState(false);
@@ -809,7 +813,70 @@ function StatsContent() {
     return ids;
   }, [cards]);
 
-  const deferredSearch = useDeferredValue(searchQuery);
+  const deferredSearch = useDeferredValue(searchQuery.trim());
+  // Search the user's ENTIRE deck without fetching it to the browser.
+  // This runs only when there is a query, never during initial Cards loading.
+  useEffect(() => {
+    if (!user?.id || !defaultDeckId || !deferredSearch) {
+      setSearchResults(null);
+      setSearchBusy(false);
+      setSearchError(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setSearchBusy(true);
+      setSearchError(null);
+      try {
+        // Search at the database, restricted to this deck. Bound the response
+        // to 30 matches so a large collection cannot recreate the timeout.
+        const escaped = deferredSearch.replace(/[%,()]/g, " ").trim();
+        if (!escaped) { setSearchResults([]); return; }
+        const pattern = `%${escaped}%`;
+        const { data, error } = await supabase.from("master_cards")
+          .select("*, deck_cards!inner(deck_id, added_at)")
+          .eq("deck_cards.deck_id", defaultDeckId)
+          .or(`japanese.ilike.${pattern},reading.ilike.${pattern},english.ilike.${pattern}`)
+          .order("id", { ascending: true })
+          .limit(30)
+          .abortSignal(AbortSignal.timeout(15000));
+        if (error) throw error;
+        const rows = data ?? [];
+        const ids = rows.map(c => c.id);
+        const scores = ids.length ? await supabase.from("user_scores")
+          .select("card_id, scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at")
+          .eq("user_id", user.id).in("card_id", ids)
+          .abortSignal(AbortSignal.timeout(15000)) : null;
+        if (scores?.error) throw scores.error;
+        const byScore = new Map((scores?.data ?? []).map(row => [row.card_id, row]));
+        const results = rows.map(c => {
+          const score = byScore.get(c.id);
+          return {
+            ...c, added_to_deck_at: c.deck_cards?.[0]?.added_at ?? null,
+            scores: score?.scores_json ?? {
+              jp_to_en: { pass: 0, fail: 0, total: 0, percent: 0 },
+              en_to_jp: { pass: 0, fail: 0, total: 0, percent: 0 },
+            },
+            is_priority: score?.is_priority ?? false,
+            prioritized_at: score?.prioritized_at ?? null,
+            reflex_time_total_ms: score?.reflex_time_total_ms ?? 0,
+            reflex_attempts: score?.reflex_attempts ?? 0,
+            last_reviewed_at: score?.updated_at ?? null,
+          } as FlashcardData;
+        });
+        if (!cancelled) setSearchResults(results);
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Cards search failed:", error);
+          setSearchResults([]);
+          setSearchError("Search is unavailable. Please retry.");
+        }
+      } finally {
+        if (!cancelled) setSearchBusy(false);
+      }
+    }, 300);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [deferredSearch, defaultDeckId, user?.id, cardsSearchVersion]);
   const [desktopList, setDesktopList] = useState(false);
   useEffect(() => {
     const media = window.matchMedia("(min-width: 768px)");
@@ -820,7 +887,7 @@ function StatsContent() {
   }, []);
   const filteredCards = useMemo(() => {
     const query = deferredSearch.toLowerCase();
-    let list = cards.filter(
+    let list = (query ? (searchResults ?? []) : cards).filter(
       (card) =>
         card.japanese.toLowerCase().includes(query) ||
         card.reading.toLowerCase().includes(query) ||
@@ -866,7 +933,7 @@ function StatsContent() {
       const dateB = new Date(b.added_to_deck_at ?? 0).getTime();
       return dateB - dateA;
     });
-  }, [cards, deferredSearch, quickFilter, cardTypeFilter, situationFilters, jlptFilters, posFilters, reviewWeek, reviewDateAnchor, slowReflexIds, recentlyReviewedIds, weakWordsIds, favoritesIds, masteredIds]);
+  }, [cards, searchResults, deferredSearch, quickFilter, cardTypeFilter, situationFilters, jlptFilters, posFilters, reviewWeek, reviewDateAnchor, slowReflexIds, recentlyReviewedIds, weakWordsIds, favoritesIds, masteredIds]);
 
   const visibleCards = useMemo(() => filteredCards.slice(0, displayLimit), [filteredCards, displayLimit]);
 
@@ -2276,6 +2343,9 @@ function StatsContent() {
             )}
           </div>
 
+          {searchBusy && <p className="my-2 text-xs text-slate-500">Searching all cards…</p>}
+          {searchError && <p className="my-2 text-xs text-amber-700">{searchError}</p>}
+          {searchQuery.trim() && !searchBusy && !searchError && searchResults && searchResults.length === 30 && <p className="my-2 text-xs text-slate-500">Showing the first 30 matches.</p>}
           {/* Card list skeleton while full content loads */}
           {initLoading && !initialCache && cards.length === 0 && (
             <div className="space-y-2.5 mb-6">
@@ -2598,14 +2668,14 @@ function StatsContent() {
             </table>
           </div>
 
-          {hasMoreCards && (searchQuery.trim() || quickFilter !== "none" ||
+          {!searchQuery.trim() && hasMoreCards && (quickFilter !== "none" ||
             cardTypeFilter !== "all" || situationFilters.length > 0 ||
             jlptFilters.length > 0 || posFilters.length > 0 || reviewWeek !== null) && (
             <p className="mt-4 text-center text-xs text-slate-500">
-              Search and filters currently cover the cards you've loaded. Tap See more to include more.
+              Filters currently cover your loaded cards. Search looks across the full deck.
             </p>
           )}
-                    {(hasMoreCards || filteredCards.length > displayLimit) && (
+                    {!searchQuery.trim() && (hasMoreCards || filteredCards.length > displayLimit) && (
             <div className="mt-8 mb-12 flex justify-center">
               <button
                 disabled={cardsLoading}
@@ -2646,7 +2716,17 @@ function StatsContent() {
             blocklist={userBlocklist}
             open={showAddSheet}
             onClose={() => setShowAddSheet(false)}
-            onAdded={fetchCards}
+            onAdded={() => {
+              // A new deck link should replace the first page immediately rather
+              // than rely on the previous 45-second snapshot.
+              if (user?.id) {
+                _statsCardsCache = null;
+                try { localStorage.removeItem(cardsCacheKey(user.id)); } catch {}
+              }
+              setDisplayLimit(30);
+              setCardsSearchVersion(v => v + 1);
+              void fetchCards(false);
+            }}
             onQueueCountChange={setPendingWordCount}
           />
         )}
