@@ -167,11 +167,13 @@ export function useAddWords({
   // ids right before linking, since there's no local card list to check against here.
   const alreadyLinked = async (cardIds: string[]): Promise<Set<string>> => {
     if (cardIds.length === 0 || !deckId) return new Set();
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("deck_cards")
       .select("card_id")
       .eq("deck_id", deckId)
       .in("card_id", cardIds);
+    // Never silently call a word "new" when the membership lookup failed.
+    if (error) throw error;
     return new Set((data ?? []).map((l) => l.card_id));
   };
 
