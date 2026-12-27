@@ -314,11 +314,17 @@ function StatsContent() {
             setInitLoading(false);
           }
 
-          // The deck is the only required request for the Cards screen.
-          // Optional stats/settings must not block card loading if unavailable.
+          // Profile and deck start IN PARALLEL. Previously the profile query
+          // waited for the deck request (up to 12 seconds), leaving the username,
+          // Premium badge and settings uninitialized while Cards was loading.
+          // Neither request is blocked by the 30-card fetch.
+          const profilePromise = fetchProfile().catch(error => {
+            console.warn("Cards profile load deferred:", error);
+          });
           const deckId = await fetchDefaultDeck();
+          void profilePromise;
+          // Secondary sections can load independently after the deck lookup.
           void Promise.allSettled([
-            fetchProfile(),
             fetchStarterPacks(),
             fetchDailyStruggles(),
             fetchDailyExplainedLines(),
