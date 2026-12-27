@@ -103,6 +103,15 @@ function StatsContent() {
   const [cards, setCards] = useState<FlashcardData[]>(() => initialCache?.cards ?? []);
   const [loading, setLoading] = useState(false);
   const [initLoading, setInitLoading] = useState(!initialCache);
+  const [showInitialSkeleton, setShowInitialSkeleton] = useState(!initialCache);
+  // Never keep the entire Cards page behind a spinner while waiting on network.
+  // Show a short skeleton for at most one second; slow card requests continue
+  // safely in the page, and their errors have an inline Retry action.
+  useEffect(() => {
+    if (!showInitialSkeleton) return;
+    const timer = window.setTimeout(() => setShowInitialSkeleton(false), 1000);
+    return () => window.clearTimeout(timer);
+  }, [showInitialSkeleton]);
   const [cardsLoadError, setCardsLoadError] = useState<string | null>(null);
   const [cardsRetryAttempt, setCardsRetryAttempt] = useState(0);
   const [cardsLoading, setCardsLoading] = useState(false);
@@ -1351,23 +1360,6 @@ function StatsContent() {
 
 
 
-  if (initLoading && !initialCache && cards.length === 0 && !cardsLoadError) return <LoadingScreen />;
-  if (cardsLoadError && cards.length === 0) return (
-    <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4 px-6 text-center">
-      <p className="font-black text-slate-800">Unable to load Cards</p>
-      <p className="text-sm text-slate-500">{cardsLoadError}</p>
-      <button
-        type="button"
-        className="rounded-xl bg-indigo-600 px-6 py-3 text-white text-sm font-black"
-        onClick={() => {
-          setCardsLoadError(null);
-          setInitLoading(true);
-          setCardsRetryAttempt(n => n + 1);
-        }}
-      >Retry loading Cards</button>
-    </div>
-  );
-
   return (
     <div className="min-h-screen bg-slate-50 pb-20 md:pb-0">
       {/* Single Parent Wrapper */}
@@ -1415,9 +1407,9 @@ function StatsContent() {
       </header>
       <main className="min-h-screen bg-slate-50 px-8 pb-8 pt-12">
         <div className="max-w-5xl mx-auto">
-          {cardsLoadError && cards.length > 0 && (
+          {cardsLoadError && (
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900" role="alert">
-              <span>Some cards are not loaded yet. {cardsLoadError}</span>
+              <span>{cards.length ? "Some cards couldn't load." : "Cards couldn't load."} {cardsLoadError}</span>
               <button
                 type="button"
                 className="rounded-lg bg-white px-3 py-2 font-bold text-amber-900"
@@ -1425,7 +1417,7 @@ function StatsContent() {
                   setCardsLoadError(null);
                   setCardsRetryAttempt(n => n + 1);
                 }}
-              >Retry background load</button>
+              >Retry Cards</button>
             </div>
           )}
 
@@ -2487,7 +2479,7 @@ function StatsContent() {
           {searchError && <p className="my-2 text-xs text-amber-700">{searchError}</p>}
           {searchQuery.trim() && !searchBusy && !searchError && searchResults && searchResults.length === 30 && <p className="my-2 text-xs text-slate-500">Showing the first 30 matches.</p>}
           {/* Card list skeleton while full content loads */}
-          {initLoading && !initialCache && cards.length === 0 && (
+          {showInitialSkeleton && initLoading && cards.length === 0 && !cardsLoadError && (
             <div className="space-y-2.5 mb-6">
               {[...Array(5)].map((_, i) => (
                 <div key={i} className="bg-white rounded-2xl border border-slate-100 p-4 animate-pulse">
@@ -2498,7 +2490,12 @@ function StatsContent() {
             </div>
           )}
 
-          {/* List Views (Mobile & Desktop) */}
+          {!showInitialSkeleton && cards.length === 0 && !cardsLoadError && initLoading && (
+            <p className="mb-5 text-center text-xs text-slate-500" role="status">
+              Fetching your first 30 cards… You can use the other Cards controls meanwhile.
+            </p>
+          )}
+                    {/* List Views (Mobile & Desktop) */}
           <div className="md:hidden space-y-2.5">
             {!desktopList && visibleCards.map((card) => {
               const isNew =
