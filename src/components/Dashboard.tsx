@@ -322,7 +322,7 @@ function OverallBanner({ level, score }: { level: string; score: number }) {
 }
 
 export default function Dashboard() {
-  const { user } = useAuth();
+  const { user, profileName, rememberProfileName } = useAuth();
   const active = usePathname() === "/";
   const [data, setData] = useState<ProfileScores | null>(
     () => readDashboardCache(user?.id ?? "")
@@ -483,6 +483,7 @@ export default function Dashboard() {
       };
       _dashboardCache.set(user.id, fresh);
       saveDashboardCache(user.id, fresh);
+      rememberProfileName(user.id, fresh.name);
       setData(fresh);
 
       // Catches badges that don't require hitting today's goal at all (mastery, JLPT
@@ -587,7 +588,8 @@ export default function Dashboard() {
     return <LoadingScreen />;
   }
 
-  const { name, streak, max_streak, daily_count, mastered_today, still_learning } = data;
+  const { streak, max_streak, daily_count, mastered_today, still_learning } = data;
+  const name = profileName ?? data.name;
   const h = new Date().getHours();
   const greeting = h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
 

@@ -25,7 +25,7 @@ const MESSAGES: Record<UsernameProblem | "error", string> = {
 // be picked up from /join at any time); the avatar fill rides the once-per-session
 // check. Both are no-ops once done.
 export default function AccountSetupGuard() {
-  const { user } = useAuth();
+  const { user, rememberProfileName } = useAuth();
   const [needsUsername, setNeedsUsername] = useState(false);
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -86,6 +86,7 @@ export default function AccountSetupGuard() {
         .update({ full_name: name.trim() })
         .eq("id", user.id);
       if (updateErr) return setError(updateErr.code === "23505" ? MESSAGES.taken : MESSAGES.error);
+      rememberProfileName(user.id, name.trim());
       setNeedsUsername(false);
       window.location.reload();
     } catch {

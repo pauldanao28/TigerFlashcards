@@ -1,21 +1,69 @@
 "use client";
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createProfileNameScope, profileNameFor, saveProfileName, type ProfileNameSnapshot } from "@/lib/profileName";
 import { supabase, PW_RECOVERY_KEY } from "@/lib/supabase";
 import { User } from "@supabase/supabase-js";
 
 interface AuthContextType {
   user: User | null;
   loading: boolean;
+  profileName: string | null;
+  rememberProfileName: (userId: string, name: string | null) => void;
 }
 
 const AuthContext = createContext<AuthContextType>({
   user: null,
   loading: true,
+  profileName: null,
+  rememberProfileName: () => {},
 });
 
 export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const [profileIdentity, setProfileIdentity] = useState<ProfileNameSnapshot | null>(null);
+  const profileScope = useRef(createProfileNameScope()).current;
+  const setAuthenticatedUser = useCallback((next: User | null) => {
+    if (profileScope.switchUser(next?.id ?? null)) setProfileIdentity(null);
+    setUser(next);
+  }, [profileScope]);
+
+  const rememberProfileName = useCallback((userId: string, name: string | null) => {
+    if (!profileScope.invalidateFor(userId)) return;
+    setProfileIdentity(saveProfileName(userId, name));
+  }, [profileScope]);
+
+  // Resolve the canonical username independently as soon as auth is known.
+  // A verified same-user cache paints synchronously while the one small query runs.
+  useEffect(() => {
+    const userId = user?.id;
+    if (!userId) return;
+    const ticket = profileScope.begin(userId);
+    if (!ticket) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    void (async () => {
+      try {
+        const { data, error } = await supabase.from("profiles")
+          .select("full_name")
+          .eq("id", userId)
+          .abortSignal(controller.signal)
+          .maybeSingle();
+        if (cancelled || controller.signal.aborted || error || !data || !profileScope.accepts(ticket)) return;
+        setProfileIdentity(saveProfileName(userId, data.full_name ?? null));
+      } catch (error) {
+        if (!cancelled && !controller.signal.aborted) console.warn("Profile name unavailable:", error);
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [user?.id, profileScope]);
 
   useEffect(() => {
     // 1. Check active sessions on load
@@ -40,7 +88,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         if (code && window.location.pathname !== "/update-password") {
           const { data, error } = await supabase.auth.exchangeCodeForSession(code);
           if (!error) {
-            setUser(data.session?.user ?? null);
+            setAuthenticatedUser(data.session?.user ?? null);
             window.history.replaceState({}, "", window.location.pathname);
             return;
           }
@@ -50,7 +98,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         const {
           data: { session },
         } = await supabase.auth.getSession();
-        setUser(session?.user ?? null);
+        setAuthenticatedUser(session?.user ?? null);
 
         // A reset link whose redirect wasn't allowed lands on the Site URL instead
         // of /update-password — the user is signed in by the link but would never
@@ -75,15 +123,15 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user ?? null);
+      setAuthenticatedUser(session?.user ?? null);
       setLoading(false);
     });
 
     return () => subscription.unsubscribe();
-  }, []);
+  }, [setAuthenticatedUser]);
 
   return (
-    <AuthContext.Provider value={{ user, loading }}>
+    <AuthContext.Provider value={{ user, loading, profileName: profileNameFor(user?.id ?? null, profileIdentity), rememberProfileName }}>
       {children}
     </AuthContext.Provider>
   );
