@@ -15,7 +15,8 @@ export const supabaseAdmin = createClient(
 const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
 const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY;
 const vapidSubject = process.env.VAPID_SUBJECT || "mailto:support@flashkado.app";
-const pushConfigured = !!(vapidPublicKey && vapidPrivateKey);
+const previewSanity = process.env.NEXT_PUBLIC_TIGERCORE_PREVIEW_SANITY === "true";
+const pushConfigured = !previewSanity && !!(vapidPublicKey && vapidPrivateKey);
 
 if (pushConfigured) {
   webpush.setVapidDetails(vapidSubject, vapidPublicKey!, vapidPrivateKey!);
@@ -36,7 +37,7 @@ export function sgDate(offsetDays = 0): string {
 }
 
 export async function deliver(rows: NotificationRow[]): Promise<{ recorded: number; pushed: number }> {
-  if (rows.length === 0) return { recorded: 0, pushed: 0 };
+  if (previewSanity || rows.length === 0) return { recorded: 0, pushed: 0 };
 
   const { data: inserted, error } = await supabaseAdmin
     .from("notifications")
