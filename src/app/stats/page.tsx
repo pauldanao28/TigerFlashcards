@@ -8,6 +8,7 @@ import { authedFetch } from "@/lib/authedFetch";
 import { supabase } from "@/lib/supabase";
 import { createCardsRequestGate, appendUniqueCards } from "@/lib/cardsRequests";
 import { useAuth } from "@/context/AuthContext";
+import { normalizeDisplayName } from "@/lib/profileName";
 import { translations } from "@/lib/languages";
 import { useUploadGuard } from "@/context/UploadGuardContext";
 import { useAppAlert } from "@/context/AlertContext";
@@ -97,7 +98,9 @@ export default function StatsPage() {
 }
 
 function StatsContent() {
-  const { user } = useAuth();
+  const { user, profileName, rememberProfileName } = useAuth();
+  const displayProfileName = profileName || normalizeDisplayName(user?.user_metadata?.full_name) ||
+    normalizeDisplayName(user?.user_metadata?.name) || "Learner";
   const active = usePathname() === "/stats";
   const router = useRouter();
   const t = translations.en;
@@ -196,7 +199,6 @@ function StatsContent() {
   >([]);
   const [isAdmin, setIsAdmin] = useState(false);
   const [isPremium, setIsPremium] = useState(false);
-  const [profileName, setProfileName] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState<string | null>(null); // non-null while editing
   const [nameError, setNameError] = useState<string | null>(null);
   const [nameSaving, setNameSaving] = useState(false);
@@ -425,7 +427,7 @@ function StatsContent() {
     const { data } = await supabase
       .from("profiles")
       .select(
-        "full_name, avatar_url, streak_count, max_streak, blocked_words, auto_play_jp, auto_play_en, sfx_enabled, swipe_only, imported_packs, is_admin, is_premium, referral_code, stats_visible_to_friends, daily_quests_enabled",
+        "avatar_url, streak_count, max_streak, blocked_words, auto_play_jp, auto_play_en, sfx_enabled, swipe_only, imported_packs, is_admin, is_premium, referral_code, stats_visible_to_friends, daily_quests_enabled",
       )
       .eq("id", user?.id)
       .abortSignal(AbortSignal.timeout(12000))
@@ -442,7 +444,6 @@ function StatsContent() {
       setOwnedPacksLoaded(true);
       setIsAdmin(data.is_admin);
       setIsPremium(data.is_premium ?? false);
-      setProfileName(data.full_name);
       setAvatarUrl(data.avatar_url ?? null);
       setReferralCode(data.referral_code ?? null);
       setStatsVisible(data.stats_visible_to_friends ?? true);
@@ -1168,7 +1169,6 @@ function StatsContent() {
   const saveUsername = async () => {
     if (!user || nameDraft == null) return;
     const next = nameDraft.trim();
-    if (next === profileName) return setNameDraft(null);
     const problem = validateUsername(nameDraft);
     if (problem) return setNameError(USERNAME_ERRORS[problem]);
     setNameSaving(true);
@@ -1177,7 +1177,7 @@ function StatsContent() {
       if (await isUsernameTaken(next, user.id)) return setNameError(USERNAME_ERRORS.taken);
       const { error } = await supabase.from("profiles").update({ full_name: next }).eq("id", user.id);
       if (error) return setNameError(error.code === "23505" ? USERNAME_ERRORS.taken : "Couldn't save. Try again.");
-      setProfileName(next);
+      rememberProfileName(user.id, next);
       setNameDraft(null);
     } catch {
       setNameError("Couldn't save. Try again.");
@@ -1427,11 +1427,11 @@ function StatsContent() {
             <div className="flex flex-col text-left">
               <h1
                 className={`
-  ${(profileName?.length || 10) > 12 ? "text-xl" : "text-3xl"} 
+  ${displayProfileName.length > 12 ? "text-xl" : "text-3xl"} 
   md:text-4xl font-black text-slate-800 italic uppercase tracking-tighter leading-none
 `}
               >
-                {profileName || user?.user_metadata?.full_name || ""}
+                {displayProfileName}
               </h1>
 
               <div className="flex items-center gap-1.5 mt-1.5">
