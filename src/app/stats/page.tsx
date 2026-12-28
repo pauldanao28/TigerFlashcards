@@ -42,7 +42,15 @@ let _statsCardsCache: StatsCardsCache | null = null;
 // page falls back to its normal cold-load behavior.
 const CARDS_CACHE_FRESH_MS = 45_000;
 function isCardsSnapshotValid(userId: string, snapshot: StatsCardsCache): boolean {
-  if (!snapshot.fetchedAt) return false;
+  // Discard legacy, corrupt or oversized paginated snapshots before React uses them.
+  if (snapshot.userId !== userId || typeof snapshot.deckId !== "string" || !snapshot.deckId ||
+      !Number.isFinite(snapshot.fetchedAt) || !snapshot.fetchedAt ||
+      !Array.isArray(snapshot.cards) || snapshot.cards.length > 30 ||
+      snapshot.cards.some(card => !card || typeof card.id !== "string" ||
+        typeof card.japanese !== "string" || typeof card.english !== "string") ||
+      typeof snapshot.nextOffset !== "number" || !Number.isInteger(snapshot.nextOffset) ||
+      snapshot.nextOffset < snapshot.cards.length || snapshot.nextOffset > 30 ||
+      typeof snapshot.hasMore !== "boolean" || (snapshot.hasMore && snapshot.nextOffset !== 30)) return false;
   try {
     const invalidated = Number(localStorage.getItem(`flashkado-cards-invalidated-${userId}`) || 0);
     return snapshot.fetchedAt > invalidated;
@@ -55,7 +63,7 @@ function loadPersistedCardsCache(userId: string): StatsCardsCache | null {
     const raw = localStorage.getItem(cardsCacheKey(userId));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    return parsed?.userId === userId ? parsed : null;
+    return parsed && isCardsSnapshotValid(userId, parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -98,7 +106,7 @@ function StatsContent() {
     if (!user) return null;
     const cache = (_statsCardsCache?.userId === user.id ? _statsCardsCache : null) ?? loadPersistedCardsCache(user.id);
     // A legacy full-deck cache is not a valid paginated snapshot.
-    return cache && typeof cache.nextOffset === "number" && typeof cache.hasMore === "boolean" ? cache : null;
+    return cache && isCardsSnapshotValid(user.id, cache) ? cache : null;
   });
   const [cards, setCards] = useState<FlashcardData[]>(() => initialCache?.cards ?? []);
   const [loading, setLoading] = useState(false);
@@ -2639,8 +2647,20 @@ function StatsContent() {
               setCards(updated);
               setScoreDetailCard(prev => prev ? { ...prev, ...meta } : null);
               if (user?.id && defaultDeckId) {
-                const next: StatsCardsCache = { userId: user.id, deckId: defaultDeckId, cards: updated, fetchedAt: Date.now() };
-                _statsCardsCache = next; savePersistedCardsCache(next);
+                const cached = _statsCardsCache?.userId === user.id ? _statsCardsCache : loadPersistedCardsCache(user.id);
+                if (cached?.deckId === defaultDeckId && isCardsSnapshotValid(user.id, cached)) {
+                  // Update metadata on the first-page snapshot without losing its
+                  // page boundary or making an old snapshot look newly fetched.
+                  const next: StatsCardsCache = {
+                    ...cached,
+                    cards: cached.cards.map(item => item.id === scoreDetailCard.id ? { ...item, ...meta } : item),
+                  };
+                  _statsCardsCache = next;
+                  savePersistedCardsCache(next);
+                } else {
+                  _statsCardsCache = null;
+                  try { localStorage.removeItem(cardsCacheKey(user.id)); } catch {}
+                }
                 try { localStorage.removeItem(`flashkado_study_cards_v3_${user.id}`); } catch {}
               }
             }} />
