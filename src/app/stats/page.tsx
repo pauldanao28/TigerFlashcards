@@ -6,6 +6,7 @@ import Link from "next/link";
 import { FlashcardData, KanjiMnemonic } from "@/lib/types";
 import { authedFetch } from "@/lib/authedFetch";
 import { supabase } from "@/lib/supabase";
+import { createCardsRequestGate, appendUniqueCards } from "@/lib/cardsRequests";
 import { useAuth } from "@/context/AuthContext";
 import { translations } from "@/lib/languages";
 import { useUploadGuard } from "@/context/UploadGuardContext";
@@ -124,6 +125,8 @@ function StatsContent() {
   const [cardsRetryAttempt, setCardsRetryAttempt] = useState(0);
   const [cardsLoading, setCardsLoading] = useState(false);
   const [cardsFullyLoaded, setCardsFullyLoaded] = useState(false);
+  const [deckVerified, setDeckVerified] = useState(false);
+  const [secondaryReady, setSecondaryReady] = useState(false);
   const [userBlocklist, setUserBlocklist] = useState<string[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [newBlockWord, setNewBlockWord] = useState("");
@@ -131,6 +134,7 @@ function StatsContent() {
   const [autoPlayEn, setAutoPlayEn] = useState(false);
   const [maxStreak, setMaxStreak] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearch = useDeferredValue(searchQuery.trim());
   const [searchResults, setSearchResults] = useState<FlashcardData[] | null>(null);
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -170,7 +174,10 @@ function StatsContent() {
   const [displayLimit, setDisplayLimit] = useState(30);
   const [hasMoreCards, setHasMoreCards] = useState(initialCache?.hasMore ?? false);
   const nextCardsOffsetRef = useRef(initialCache?.nextOffset ?? 0);
-  const fetchingCardsRef = useRef(false);
+  const cardsRequestGate = useRef(createCardsRequestGate()).current;
+  const progressRequestGate = useRef(createCardsRequestGate()).current;
+  const verifiedDeckRef = useRef<string | null>(null);
+  const forceFreshCardsRef = useRef(false);
   const [defaultDeckId, setDefaultDeckId] = useState<string | null>(() => initialCache?.deckId ?? null);
   const [deckTitle, setDeckTitle] = useState("Main Deck");
   const [isEditingTitle, setIsEditingTitle] = useState(false);
@@ -246,51 +253,29 @@ function StatsContent() {
   }, [uploadBusy]);
 
   const fetchStarterPacks = async () => {
-    const { data, error } = await supabase.from("starter_packs").select("*").order("created_at"); // Fetches id, name, description, card_data, etc.
+    const { data, error } = await supabase.from("starter_packs").select("*").order("created_at").abortSignal(AbortSignal.timeout(12000)); // Secondary collection data.
     if (data) setStarterPacks(data);
   };
 
-  const fetchDecks = async () => {
-    if (!user) return;
-
-    const { data: decks, error } = await supabase
-      .from("decks")
-      .select("id, title, is_default")
-      .eq("user_id", user.id);
-
-    if (error) {
-      console.error("Error fetching decks:", error);
-      return;
-    }
-
-    if (decks && decks.length > 0) {
-      // 1. Try to find the one marked 'is_default'
-      const defaultDeck = decks.find((d) => d.is_default) || decks[0];
-
-      // 2. Set the ID so the "Add to Deck" button actually works
-      setDefaultDeckId(defaultDeck.id);
-    } else {
-      // 3. Optional: If they have NO decks, create one for them
-      console.log(
-        "No decks found for user. You might need to create a 'Main Deck' first.",
-      );
-    }
+  const retryCards = () => {
+    forceFreshCardsRef.current = true;
+    setCardsRetryAttempt(n => n + 1);
   };
   // Re-checks (not just reads) on every visit — a cheap idempotent RPC call, kept
   // here (even though Badges no longer displays on this page) so someone who opens
   // Cards before ever visiting Home still gets prompt awarding; Home and StudyView's
   // own checks cover the toast/display side now.
   useEffect(() => {
-    if (!user || !active) return;
+    if (!user || !active || !secondaryReady) return;
     supabase.rpc("check_and_award_badges").then(({ error }) => {
       if (error) console.error("Error checking badges:", error.message);
     });
-  }, [user?.id, active]);
+  }, [user?.id, active, secondaryReady]);
 
   // Grammar summary for the compact card — same mastery bar (>=3 attempts, >=80%)
   // and "touched" filter as /stats/grammar uses, so the count matches the full page.
   useEffect(() => {
-    if (!user || !active) return;
+    if (!user || !active || !secondaryReady) return;
     (async () => {
       const { data: sData, error } = await supabase
         .from("user_grammar_scores")
@@ -301,87 +286,127 @@ function StatsContent() {
       const mastered = touched.filter((s) => s.total >= 3 && s.percent >= 80).length;
       setGrammarStats({ mastered, total: touched.length });
     })();
-  }, [user?.id, active]);
+  }, [user?.id, active, secondaryReady]);
 
-  // 1. Fetch the user's basic info first
+  // The cache can paint immediately, but only the confirmed current deck may
+  // start a network page. Profile and deck lookups run in parallel.
   useEffect(() => {
-    const initData = async () => {
-      if (user) {
-        try {
-          // Cache hit (in-memory, else the persisted fallback): populate cards instantly
-          // so the page renders without waiting for the big fetch. fetchCards still runs
-          // below once defaultDeckId is set — on purpose, to revalidate this snapshot in
-          // the background rather than trusting it for the rest of the session.
-          const cached = (_statsCardsCache?.userId === user.id ? _statsCardsCache : null) ?? loadPersistedCardsCache(user.id);
-          if (cached && typeof cached.nextOffset === "number" && typeof cached.hasMore === "boolean" && isCardsSnapshotValid(user.id, cached)) {
-            setCards(cached.cards);
-            nextCardsOffsetRef.current = cached.nextOffset ?? 0;
-            setHasMoreCards(cached.hasMore ?? true);
-            setCardsFullyLoaded(!(cached.hasMore ?? true));
-            setDefaultDeckId(cached.deckId);
-            setInitLoading(false);
-          }
+    if (!active || !user) return;
+    let cancelled = false;
+    const userId = user.id;
+    verifiedDeckRef.current = null;
+    cardsRequestGate.cancel();
+    setDeckVerified(false);
+    setCardsLoading(false);
+    setSecondaryReady(false);
+    setCardsLoadError(null);
 
-          // Profile and deck start IN PARALLEL. Previously the profile query
-          // waited for the deck request (up to 12 seconds), leaving the username,
-          // Premium badge and settings uninitialized while Cards was loading.
-          // Neither request is blocked by the 30-card fetch.
-          const profilePromise = fetchProfile().catch(error => {
-            console.warn("Cards profile load deferred:", error);
-          });
-          const deckId = await fetchDefaultDeck();
-          void profilePromise;
-          // Secondary sections can load independently after the deck lookup.
-          void Promise.allSettled([
-            fetchStarterPacks(),
-            fetchDailyStruggles(),
-            fetchDailyExplainedLines(),
-          ]);
-          // Nothing to wait for (no deck → fetchCards never runs) — reveal now. Otherwise
-          // leave the gate to fetchCards's own first-page handler, so the page doesn't
-          // show every stat at zero before the real numbers land.
-          if ((!cached || typeof cached.nextOffset !== "number" || !isCardsSnapshotValid(user.id, cached)) && !deckId) setInitLoading(false);
-        } catch (error) {
-          console.error("Error loading stats:", error);
-          const detail = error && typeof error === "object"
-            ? error as { code?: string; message?: string }
-            : null;
-          setCardsLoadError(`Deck lookup failed${detail?.code ? ` (${detail.code})` : ""}: ${detail?.message ?? String(error)}`);
-          setInitLoading(false);
-        }
-      }
+    const cached = (_statsCardsCache?.userId === userId ? _statsCardsCache : null) ?? loadPersistedCardsCache(userId);
+    const snapshot = cached && isCardsSnapshotValid(userId, cached) ? cached : null;
+    const displayedDeckId = snapshot?.deckId ?? defaultDeckId;
+    if (snapshot) {
+      setCards(snapshot.cards);
+      setDisplayLimit(30);
+      setDefaultDeckId(snapshot.deckId);
+      nextCardsOffsetRef.current = snapshot.nextOffset ?? 0;
+      setHasMoreCards(snapshot.hasMore ?? false);
+      setCardsFullyLoaded(!snapshot.hasMore);
+      setInitLoading(false);
+    } else {
+      setInitLoading(true);
+    }
+
+    const clearDeckSnapshot = () => {
+      if (_statsCardsCache?.userId === userId) _statsCardsCache = null;
+      try { localStorage.removeItem(cardsCacheKey(userId)); } catch {}
+      setCards([]);
+      nextCardsOffsetRef.current = 0;
+      setDisplayLimit(30);
+      setHasMoreCards(false);
+      setCardsFullyLoaded(false);
+      setProgressCounts(null);
     };
 
-    if (active) initData();
+    void fetchProfile().catch(error => {
+      console.warn("Cards profile load deferred:", error);
+    });
+    void (async () => {
+      try {
+        const deck = await fetchDefaultDeck();
+        if (cancelled) return;
+        if (!deck) {
+          clearDeckSnapshot();
+          setDefaultDeckId(null);
+          setDeckTitle("Main Deck");
+          setTempTitle("");
+          setCardsLoadError("No deck was found for this account.");
+          setInitLoading(false);
+          setSecondaryReady(true);
+          return;
+        }
+        if (displayedDeckId !== deck.id) clearDeckSnapshot();
+        verifiedDeckRef.current = deck.id;
+        setDefaultDeckId(deck.id);
+        setDeckTitle(deck.title);
+        setTempTitle(deck.title);
+        setDeckVerified(true);
+      } catch (error) {
+        if (cancelled) return;
+        console.error("Error loading stats:", error);
+        const detail = error && typeof error === "object"
+          ? error as { code?: string; message?: string }
+          : null;
+        setCardsLoadError(`Deck lookup failed${detail?.code ? ` (${detail.code})` : ""}: ${detail?.message ?? String(error)}`);
+        setInitLoading(false);
+        setSecondaryReady(true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      verifiedDeckRef.current = null;
+      cardsRequestGate.cancel();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id, active, cardsRetryAttempt]);
 
-  // 2. ONLY fetch cards once we have a valid Deck ID — runs even after a cache hit above,
-  // to revalidate that snapshot in the background (stale-while-revalidate).
+  // Start exactly one first page after verification. A recent, valid snapshot
+  // needs no request on a warm visit; an explicit retry always revalidates.
   useEffect(() => {
-    if (!active || !user || !defaultDeckId) return;
-    // Avoid downloading the same complete deck again when bouncing between tabs.
-    // Only skip when the Cards-specific snapshot is recent and belongs to this
-    // exact user/deck. A missing timestamp always triggers revalidation.
+    if (!active || !user || !deckVerified || !defaultDeckId ||
+        verifiedDeckRef.current !== defaultDeckId) return;
+    const force = forceFreshCardsRef.current;
+    forceFreshCardsRef.current = false;
     const cached = (_statsCardsCache?.userId === user.id ? _statsCardsCache : null) ?? loadPersistedCardsCache(user.id);
-    if (cached?.deckId === defaultDeckId && typeof cached.nextOffset === "number" && typeof cached.hasMore === "boolean" && cached.fetchedAt &&
-        isCardsSnapshotValid(user.id, cached) &&
-        Date.now() - cached.fetchedAt < CARDS_CACHE_FRESH_MS) {
+    if (!force && cached?.deckId === defaultDeckId && isCardsSnapshotValid(user.id, cached) &&
+        cached.fetchedAt && Date.now() - cached.fetchedAt < CARDS_CACHE_FRESH_MS) {
       setCards(cached.cards);
+      setDisplayLimit(30);
       nextCardsOffsetRef.current = cached.nextOffset ?? 0;
-      setHasMoreCards(cached.hasMore ?? true);
-      setCardsFullyLoaded(!(cached.hasMore ?? true));
+      setHasMoreCards(cached.hasMore ?? false);
+      setCardsFullyLoaded(!cached.hasMore);
       setInitLoading(false);
+      setSecondaryReady(true);
       return;
     }
     void fetchCards(false);
-  }, [user?.id, defaultDeckId, active, cardsRetryAttempt]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, defaultDeckId, active, deckVerified, cardsRetryAttempt]);
+
+  // These sections do not compete with the first page. Preserve the existing
+  // pack and activity UI, but only request it after the first-page outcome.
+  useEffect(() => {
+    if (!user || !active || !secondaryReady) return;
+    void Promise.allSettled([fetchStarterPacks(), fetchDailyStruggles(), fetchDailyExplainedLines()]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, active, secondaryReady]);
 
   // Struggling/Explained Today are both written to from Study — often a *separate*
   // window (the Mini Mode popup), not just a different in-app page. visibilitychange
   // alone doesn't reliably fire across separate windows (it's really meant for
   // tab-switching/minimizing within one), so also listen for window focus, which does.
   useEffect(() => {
-    if (!user || !active) return;
+    if (!user || !active || !secondaryReady) return;
     const refetch = () => {
       fetchDailyStruggles();
       fetchDailyExplainedLines();
@@ -394,7 +419,7 @@ function StatsContent() {
       window.removeEventListener("focus", refetch);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id, active]);
+  }, [user?.id, active, secondaryReady]);
 
   const fetchProfile = async () => {
     const { data } = await supabase
@@ -403,6 +428,7 @@ function StatsContent() {
         "full_name, avatar_url, streak_count, max_streak, blocked_words, auto_play_jp, auto_play_en, sfx_enabled, swipe_only, imported_packs, is_admin, is_premium, referral_code, stats_visible_to_friends, daily_quests_enabled",
       )
       .eq("id", user?.id)
+      .abortSignal(AbortSignal.timeout(12000))
       .single();
 
     if (data) {
@@ -426,7 +452,7 @@ function StatsContent() {
 
   // Returns the deck id (or null if the user has none) so the caller can tell whether
   // there's a card fetch to wait for before revealing the page.
-  const fetchDefaultDeck = async (): Promise<string | null> => {
+  const fetchDefaultDeck = async () => {
     if (!user) return null;
     // Avoid .single() on a default-only lookup: older accounts can have a
     // perfectly usable deck without is_default = true.
@@ -438,12 +464,7 @@ function StatsContent() {
       .limit(1)
       .abortSignal(AbortSignal.timeout(12000));
     if (error) throw error;
-    const deck = data?.[0];
-    if (!deck) return null;
-    setDefaultDeckId(deck.id);
-    setDeckTitle(deck.title);
-    setTempTitle(deck.title);
-    return deck.id;
+    return data?.[0] ?? null;
   };
 
   // "Struggling Today" — cards graded Fail at least DAILY_STRUGGLE_THRESHOLD times today
@@ -509,7 +530,7 @@ function StatsContent() {
 
   // 3. Add the update function
   const updateDeckTitle = async () => {
-    if (!tempTitle.trim() || !defaultDeckId) return;
+    if (!tempTitle.trim() || !deckVerified || !defaultDeckId || verifiedDeckRef.current !== defaultDeckId) return;
 
     const { error } = await supabase
       .from("decks")
@@ -552,12 +573,16 @@ function StatsContent() {
   // Cards tab is demand-paged: the first 30 links, and another 30 ONLY
   // when the user presses See more. Never scan the entire deck in the background.
   const fetchCards = async (append = false) => {
-    if (!user || !defaultDeckId || fetchingCardsRef.current) return;
-    fetchingCardsRef.current = true;
+    if (!active || !user || !defaultDeckId ||
+        verifiedDeckRef.current !== defaultDeckId || (append && !hasMoreCards)) return;
+    const ticket = cardsRequestGate.begin(append);
+    if (!ticket) return;
+    const signal = ticket.controller.signal;
     setCardsLoading(true);
     setCardsLoadError(null);
     const userId = user.id;
     const deckId = defaultDeckId;
+    const startedAt = Date.now();
     const offset = append ? nextCardsOffsetRef.current : 0;
     try {
       const PAGE_SIZE = 30;
@@ -569,8 +594,10 @@ function StatsContent() {
         .order("added_at", { ascending: false })
         .order("card_id", { ascending: true })
         .range(offset, offset + PAGE_SIZE)
-        .abortSignal(AbortSignal.timeout(15000));
+        .abortSignal(signal);
       if (linksError) throw linksError;
+      if (!cardsRequestGate.isCurrent(ticket)) return;
+      if (signal.aborted) throw new Error("Cards request timed out.");
       const page = (links ?? []).slice(0, PAGE_SIZE);
       const more = (links?.length ?? 0) > PAGE_SIZE;
       const ids = page.map(link => link.card_id);
@@ -578,11 +605,11 @@ function StatsContent() {
       if (ids.length) {
         const [cardRes, scoreRes] = await Promise.all([
           supabase.from("master_cards").select("*")
-            .in("id", ids).abortSignal(AbortSignal.timeout(15000)),
+            .in("id", ids).abortSignal(signal),
           supabase.from("user_scores")
             .select("card_id, scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at")
             .eq("user_id", userId).in("card_id", ids)
-            .abortSignal(AbortSignal.timeout(15000)),
+            .abortSignal(signal),
         ]);
         if (cardRes.error) throw cardRes.error;
         if (scoreRes.error) throw scoreRes.error;
@@ -607,35 +634,62 @@ function StatsContent() {
           } as FlashcardData];
         });
       }
-      const previous = append ? cards : [];
-      const next = [...previous, ...batch];
+      if (!cardsRequestGate.isCurrent(ticket) || verifiedDeckRef.current !== deckId) return;
+      if (signal.aborted) throw new Error("Cards request timed out.");
+      // Advance by consumed deck links, not hydrated rows: missing rows must
+      // never repeat an offset. A concurrent refresh always supersedes append.
       nextCardsOffsetRef.current = offset + page.length;
       setHasMoreCards(more);
       setCardsFullyLoaded(!more);
-      setCards(next);
-      setInitLoading(false);
-      // Keep only the first page in cache. Reopening Cards always starts with
-      // 30, even if the user previously tapped See more several times.
-      const cache: StatsCardsCache = {
-        userId, deckId, cards: next.slice(0, 30), fetchedAt: Date.now(),
-        nextOffset: Math.min(nextCardsOffsetRef.current, 30),
-        hasMore: more || next.length > 30,
-      };
-      _statsCardsCache = cache;
-      savePersistedCardsCache(cache);
+      if (append) {
+        setCards(previous => appendUniqueCards(previous, batch));
+        setDisplayLimit(prev => prev + PAGE_SIZE);
+        // Do not rewrite or extend the first-page snapshot on append. Otherwise
+        // a sparse first page can cache cards from later pages at offset 30.
+      } else {
+        const firstPage = appendUniqueCards<FlashcardData>([], batch);
+        setCards(firstPage);
+        setDisplayLimit(30);
+        const cache: StatsCardsCache = {
+          userId, deckId, cards: firstPage, fetchedAt: startedAt,
+          nextOffset: page.length, hasMore: more,
+        };
+        _statsCardsCache = cache;
+        savePersistedCardsCache(cache);
+      }
     } catch (err) {
+      if (!cardsRequestGate.isCurrent(ticket)) return;
       console.error("Cards page fetch failed:", err);
       const detail = err && typeof err === "object"
         ? err as { code?: string; message?: string; name?: string }
         : null;
-      setCardsLoadError(detail?.code
-        ? `Cards request failed (${detail.code}): ${detail.message ?? "Unknown error"}`
-        : `Cards request failed: ${detail?.message ?? String(err)}`);
+      setCardsLoadError(signal.aborted
+        ? "Cards request timed out. Please retry."
+        : detail?.code
+          ? `Cards request failed (${detail.code}): ${detail.message ?? "Unknown error"}`
+          : `Cards request failed: ${detail?.message ?? String(err)}`);
     } finally {
-      fetchingCardsRef.current = false;
-      setCardsLoading(false);
-      setInitLoading(false);
+      // A stale request must not turn off another request's loading state.
+      if (cardsRequestGate.finish(ticket)) {
+        setCardsLoading(false);
+        setInitLoading(false);
+        if (!append) setSecondaryReady(true);
+      }
     }
+  };
+
+  const refreshAfterDeckMutation = () => {
+    if (user) {
+      if (_statsCardsCache?.userId === user.id) _statsCardsCache = null;
+      try { localStorage.removeItem(cardsCacheKey(user.id)); } catch {}
+    }
+    setHasMoreCards(false);
+    setCardsFullyLoaded(false);
+    setDisplayLimit(30);
+    setCardsSearchVersion(v => v + 1);
+    setProgressVersion(v => v + 1);
+    // A replacement cancels any in-flight append rather than dropping refresh.
+    void fetchCards(false);
   };
 
   const handleDeleteAccount = async () => {
@@ -663,6 +717,10 @@ function StatsContent() {
   };
 
   const deleteCard = async (id: string) => {
+    if (!deckVerified || !defaultDeckId || verifiedDeckRef.current !== defaultDeckId) {
+      showAlert("Please wait until your deck is verified.");
+      return;
+    }
     if (!(await showConfirm("Remove this card from your collection?"))) return;
 
     const { error: linkErr } = await supabase
@@ -683,6 +741,7 @@ function StatsContent() {
     }
 
     setCards((prev) => prev.filter((c) => c.id !== id));
+    refreshAfterDeckMutation();
   };
 
   // Rolling cap: starring a 31st word bumps whichever one has been starred longest,
@@ -793,60 +852,14 @@ function StatsContent() {
     return total > 0 ? Math.round((pass / total) * 100) : 0;
   };
 
-  // Slow Reflex / Recently Reviewed / Weak Words / Favorites quick filters — same
-  // definitions StudyView's own Focus filter and Weak Words/Priority Words lists used
-  // before those moved here (slowReflexIds: reflex_attempts >= 3; weakWordsIds: 10+
-  // tries but <30% combined accuracy; favoritesIds: starred via the priority toggle).
-  const slowReflexIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const c of cards) {
-      if ((c.reflex_attempts ?? 0) >= 3) ids.add(c.id);
-    }
-    return ids;
-  }, [cards]);
-
-  const recentlyReviewedIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const c of cards) {
-      const total = (c.scores?.jp_to_en?.total ?? 0) + (c.scores?.en_to_jp?.total ?? 0);
-      if (c.last_reviewed_at && total > 0) ids.add(c.id);
-    }
-    return ids;
-  }, [cards]);
-
-  const weakWordsIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const c of cards) {
-      const jp = c.scores?.jp_to_en;
-      const en = c.scores?.en_to_jp;
-      const total = (jp?.total ?? 0) + (en?.total ?? 0);
-      if (total >= 10 && cardOverallPercent(c) < 30) ids.add(c.id);
-    }
-    return ids;
-  }, [cards]);
-
-  const favoritesIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const c of cards) {
-      if (c.is_priority) ids.add(c.id);
-    }
-    return ids;
-  }, [cards]);
-
-  // Mastered = either direction ≥70% with 5+ passes (same rule cardScoreStatus
-  // uses for the inline tag) — replaces the old Mastered StatCard tile/drill-down.
-  const masteredIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const c of cards) {
-      if (cardScoreStatus(c) === "mastered") ids.add(c.id);
-    }
-    return ids;
-  }, [cards]);
+  // Apply quick-filter predicates to each row's actual score, including
+  // results from the server-side search outside the locally loaded page.
+  const reviewTotal = (c: FlashcardData) => (c.scores?.jp_to_en?.total ?? 0) + (c.scores?.en_to_jp?.total ?? 0);
 
   // A single lightweight aggregate counts every score row in this user's deck.
   // Refresh only when opening Cards or after a successful add / change.
   useEffect(() => {
-    if (!user?.id || !defaultDeckId || !active) return;
+    if (!user?.id || !deckVerified || !defaultDeckId || !active || !secondaryReady) return;
     let cancelled = false;
     void (async () => {
       const { data, error } = await supabase.rpc("get_cards_progress_counts", {
@@ -864,20 +877,24 @@ function StatsContent() {
       }
     })();
     return () => { cancelled = true; };
-  }, [user?.id, defaultDeckId, active, progressVersion]);
+  }, [user?.id, defaultDeckId, active, progressVersion, deckVerified, secondaryReady]);
 
   // Resolve progress selection from the entire deck only when tapped, in pages
   // of 30. The ordinary 30-card browsing cache is unaffected.
   useEffect(() => {
-    if (!user?.id || !defaultDeckId || !active ||
+    if (!user?.id || !deckVerified || !defaultDeckId || !active || deferredSearch ||
         (quickFilter !== "mastered" && quickFilter !== "weakWords")) {
+      progressRequestGate.cancel();
       setProgressCards([]);
       setProgressOffset(0);
       setProgressHasMore(false);
+      setProgressLoading(false);
       setProgressError(null);
       return;
     }
-    let cancelled = false;
+    const ticket = progressRequestGate.begin(false);
+    if (!ticket) return;
+    const signal = ticket.controller.signal;
     setProgressCards([]);
     setProgressOffset(0);
     setProgressHasMore(false);
@@ -888,38 +905,41 @@ function StatsContent() {
         const { data, error } = await supabase.rpc("get_cards_progress_ids", {
           p_deck_id: defaultDeckId, p_filter: quickFilter,
           p_offset: 0, p_limit: 30,
-        }).abortSignal(AbortSignal.timeout(15000));
+        }).abortSignal(signal);
         if (error) throw error;
+        if (!progressRequestGate.isCurrent(ticket)) return;
+        if (signal.aborted) throw new Error("Progress request timed out.");
         const ids = (data ?? []).map((r: { card_id: string }) => r.card_id);
-        const next = await hydrateProgressCardIds(ids);
-        if (cancelled) return;
+        const next = await hydrateProgressCardIds(ids, signal);
+        if (!progressRequestGate.isCurrent(ticket)) return;
+        if (signal.aborted) throw new Error("Progress request timed out.");
         setProgressCards(next);
         setProgressOffset(ids.length);
         const count = progressCounts?.[quickFilter];
         setProgressHasMore(count != null ? ids.length < count : ids.length === 30);
       } catch (error) {
-        if (!cancelled) {
+        if (progressRequestGate.isCurrent(ticket)) {
           console.error("Progress load failed:", error);
           setProgressError("Could not load this progress group. Please retry.");
         }
       } finally {
-        if (!cancelled) setProgressLoading(false);
+        if (progressRequestGate.finish(ticket)) setProgressLoading(false);
       }
     };
     void load();
-    return () => { cancelled = true; };
+    return () => { progressRequestGate.cancel(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id, defaultDeckId, active, quickFilter, progressVersion]);
+  }, [user?.id, defaultDeckId, active, quickFilter, progressVersion, deckVerified, deferredSearch]);
 
-  async function hydrateProgressCardIds(ids: string[]): Promise<FlashcardData[]> {
+  async function hydrateProgressCardIds(ids: string[], signal: AbortSignal): Promise<FlashcardData[]> {
     if (!user || !defaultDeckId || !ids.length) return [];
     const [cardRes, scoreRes, linkRes] = await Promise.all([
-      supabase.from("master_cards").select("*").in("id", ids).abortSignal(AbortSignal.timeout(15000)),
+      supabase.from("master_cards").select("*").in("id", ids).abortSignal(signal),
       supabase.from("user_scores")
         .select("card_id, scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at")
-        .eq("user_id", user.id).in("card_id", ids).abortSignal(AbortSignal.timeout(15000)),
+        .eq("user_id", user.id).in("card_id", ids).abortSignal(signal),
       supabase.from("deck_cards").select("card_id, added_at")
-        .eq("deck_id", defaultDeckId).in("card_id", ids).abortSignal(AbortSignal.timeout(15000)),
+        .eq("deck_id", defaultDeckId).in("card_id", ids).abortSignal(signal),
     ]);
     if (cardRes.error) throw cardRes.error;
     if (scoreRes.error) throw scoreRes.error;
@@ -947,45 +967,59 @@ function StatsContent() {
   }
 
   const fetchMoreProgressCards = async () => {
-    if (!user || !defaultDeckId || progressLoading || !progressHasMore ||
+    if (!user || !deckVerified || !defaultDeckId || !active || deferredSearch || !progressHasMore ||
         (quickFilter !== "mastered" && quickFilter !== "weakWords")) return;
+    const ticket = progressRequestGate.begin(true);
+    if (!ticket) return;
+    const signal = ticket.controller.signal;
     setProgressLoading(true);
     setProgressError(null);
     try {
       const { data, error } = await supabase.rpc("get_cards_progress_ids", {
         p_deck_id: defaultDeckId, p_filter: quickFilter,
         p_offset: progressOffset, p_limit: 30,
-      }).abortSignal(AbortSignal.timeout(15000));
+      }).abortSignal(signal);
       if (error) throw error;
+      if (!progressRequestGate.isCurrent(ticket)) return;
+      if (signal.aborted) throw new Error("Progress request timed out.");
       const ids = (data ?? []).map((r: { card_id: string }) => r.card_id);
-      const next = await hydrateProgressCardIds(ids);
-      setProgressCards(prev => [...prev, ...next]);
+      const next = await hydrateProgressCardIds(ids, signal);
+      if (!progressRequestGate.isCurrent(ticket)) return;
+      if (signal.aborted) throw new Error("Progress request timed out.");
+      setProgressCards(prev => appendUniqueCards(prev, next));
+      setDisplayLimit(prev => prev + 30);
       const offset = progressOffset + ids.length;
       setProgressOffset(offset);
       const count = progressCounts?.[quickFilter];
       setProgressHasMore(count != null ? offset < count : ids.length === 30);
     } catch (error) {
-      console.error("More progress cards failed:", error);
-      setProgressError("Could not load more cards. Please retry.");
+      if (progressRequestGate.isCurrent(ticket)) {
+        console.error("More progress cards failed:", error);
+        setProgressError("Could not load more cards. Please retry.");
+      }
     } finally {
-      setProgressLoading(false);
+      if (progressRequestGate.finish(ticket)) setProgressLoading(false);
     }
   };
 
-  const deferredSearch = useDeferredValue(searchQuery.trim());
   // Search the user's ENTIRE deck without fetching it to the browser.
   // This runs only when there is a query, never during initial Cards loading.
   useEffect(() => {
-    if (!user?.id || !defaultDeckId || !deferredSearch) {
+    if (!user?.id || !deckVerified || !defaultDeckId || !active || !deferredSearch) {
       setSearchResults(null);
       setSearchBusy(false);
       setSearchError(null);
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
+    let deadline: number | undefined;
+    // Clear the prior query immediately; do not show stale results under new text.
+    setSearchResults(null);
+    setSearchBusy(true);
+    setSearchError(null);
     const timer = window.setTimeout(async () => {
-      setSearchBusy(true);
-      setSearchError(null);
+      deadline = window.setTimeout(() => controller.abort(), 12000);
       try {
         // Search at the database, restricted to this deck. Bound the response
         // to 30 matches so a large collection cannot recreate the timeout.
@@ -998,15 +1032,18 @@ function StatsContent() {
           .or(`japanese.ilike.${pattern},reading.ilike.${pattern},english.ilike.${pattern}`)
           .order("id", { ascending: true })
           .limit(30)
-          .abortSignal(AbortSignal.timeout(15000));
+          .abortSignal(controller.signal);
         if (error) throw error;
+        if (cancelled) return;
+        if (controller.signal.aborted) throw new Error("Search timed out.");
         const rows = data ?? [];
         const ids = rows.map(c => c.id);
         const scores = ids.length ? await supabase.from("user_scores")
           .select("card_id, scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at")
           .eq("user_id", user.id).in("card_id", ids)
-          .abortSignal(AbortSignal.timeout(15000)) : null;
+          .abortSignal(controller.signal) : null;
         if (scores?.error) throw scores.error;
+        if (controller.signal.aborted) throw new Error("Search timed out.");
         const byScore = new Map((scores?.data ?? []).map(row => [row.card_id, row]));
         const results = rows.map(c => {
           const score = byScore.get(c.id);
@@ -1023,19 +1060,25 @@ function StatsContent() {
             last_reviewed_at: score?.updated_at ?? null,
           } as FlashcardData;
         });
-        if (!cancelled) setSearchResults(results);
+        if (!cancelled && !controller.signal.aborted) setSearchResults(results);
       } catch (error) {
         if (!cancelled) {
           console.error("Cards search failed:", error);
           setSearchResults([]);
-          setSearchError("Search is unavailable. Please retry.");
+          setSearchError(controller.signal.aborted ? "Search timed out. Please retry." : "Search is unavailable. Please retry.");
         }
       } finally {
+        if (deadline !== undefined) window.clearTimeout(deadline);
         if (!cancelled) setSearchBusy(false);
       }
     }, 300);
-    return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [deferredSearch, defaultDeckId, user?.id, cardsSearchVersion]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (deadline !== undefined) window.clearTimeout(deadline);
+      controller.abort();
+    };
+  }, [deferredSearch, defaultDeckId, user?.id, cardsSearchVersion, deckVerified, active]);
   const [desktopList, setDesktopList] = useState(false);
   useEffect(() => {
     const media = window.matchMedia("(min-width: 768px)");
@@ -1047,12 +1090,9 @@ function StatsContent() {
   const filteredCards = useMemo(() => {
     const query = deferredSearch.toLowerCase();
     const fullDeckProgress = !query && (quickFilter === "mastered" || quickFilter === "weakWords");
-    let list = (query ? (searchResults ?? []) : fullDeckProgress ? progressCards : cards).filter(
-      (card) =>
-        (card.japanese ?? "").toLowerCase().includes(query) ||
-        (card.reading ?? "").toLowerCase().includes(query) ||
-        (card.english ?? "").toLowerCase().includes(query),
-    );
+    // Server search already limits/matches the whole deck; copy so sort never
+    // mutates a React state array. Metadata and progress still filter returned rows.
+    let list = [...(query ? (searchResults ?? []) : fullDeckProgress ? progressCards : cards)];
     list = list.filter(c => cardMatchesMetadata(c, cardTypeFilter, situationFilters));
     if (jlptFilters.length) list = list.filter(c => c.jlpt_level && jlptFilters.includes(c.jlpt_level));
     if (posFilters.length) list = list.filter(c => posFilters.includes(c.partOfSpeech ?? "noun"));
@@ -1067,11 +1107,11 @@ function StatsContent() {
           age >= reviewWeek * weekMs && age < (reviewWeek + 1) * weekMs;
       });
     }
-    if (quickFilter === "slowReflex") list = list.filter((c) => slowReflexIds.has(c.id));
-    if (quickFilter === "recentlyReviewed") list = list.filter((c) => recentlyReviewedIds.has(c.id));
-    if (quickFilter === "weakWords" && !fullDeckProgress) list = list.filter((c) => weakWordsIds.has(c.id));
-    if (quickFilter === "favorites") list = list.filter((c) => favoritesIds.has(c.id));
-    if (quickFilter === "mastered" && !fullDeckProgress) list = list.filter((c) => masteredIds.has(c.id));
+    if (quickFilter === "slowReflex") list = list.filter(c => (c.reflex_attempts ?? 0) >= 3);
+    if (quickFilter === "recentlyReviewed") list = list.filter(c => Boolean(c.last_reviewed_at) && reviewTotal(c) > 0);
+    if (quickFilter === "weakWords" && !fullDeckProgress) list = list.filter(c => reviewTotal(c) >= 10 && cardOverallPercent(c) < 30);
+    if (quickFilter === "favorites") list = list.filter(c => c.is_priority);
+    if (quickFilter === "mastered" && !fullDeckProgress) list = list.filter(c => cardScoreStatus(c) === "mastered");
 
     return list.sort((a, b) => {
       if (quickFilter === "slowReflex") {
@@ -1093,7 +1133,7 @@ function StatsContent() {
       const dateB = new Date(b.added_to_deck_at ?? 0).getTime();
       return dateB - dateA;
     });
-  }, [cards, progressCards, searchResults, deferredSearch, quickFilter, cardTypeFilter, situationFilters, jlptFilters, posFilters, reviewWeek, reviewDateAnchor, slowReflexIds, recentlyReviewedIds, weakWordsIds, favoritesIds, masteredIds]);
+  }, [cards, progressCards, searchResults, deferredSearch, quickFilter, cardTypeFilter, situationFilters, jlptFilters, posFilters, reviewWeek, reviewDateAnchor]);
 
   const visibleCards = useMemo(() => filteredCards.slice(0, displayLimit), [filteredCards, displayLimit]);
 
@@ -1208,11 +1248,11 @@ function StatsContent() {
     cards.length === 0 ? [] : (pack.card_data ?? []).filter((w) => !deckForms.has(w.japanese));
 
   const importPack = async (pack: any, opts?: { silent?: boolean }) => {
-    if (!defaultDeckId) {
+    if (!deckVerified || !defaultDeckId || verifiedDeckRef.current !== defaultDeckId) {
       showAlert(
-        "Deck ID is missing. Still loading your profile... please try again in 1 second.",
+        "Deck is not verified yet. Please retry after your deck loads.",
       );
-      fetchDecks(); // Manually trigger a refresh
+      retryCards(); // Manually retry the verified deck lookup
       return;
     }
 
@@ -1317,7 +1357,7 @@ function StatsContent() {
 
       // 5. Update local state
       setOwnedPacks(updatedPacks);
-      void fetchCards(false);
+      refreshAfterDeckMutation();
       if (!opts?.silent) {
         setTriage({ packName: pack.name, cards: uploadedCards.map((c) => ({ id: c.id, japanese: c.japanese, english: c.english })) });
       }
@@ -1429,7 +1469,7 @@ function StatsContent() {
                 className="rounded-lg bg-white px-3 py-2 font-bold text-amber-900"
                 onClick={() => {
                   setCardsLoadError(null);
-                  setCardsRetryAttempt(n => n + 1);
+                  retryCards();
                 }}
               >Retry Cards</button>
             </div>
@@ -2403,14 +2443,14 @@ function StatsContent() {
               <span className="text-[10px] font-black uppercase tracking-widest text-amber-700">{t.duplicates_review} →</span>
             </button>
           )}
-          {showDuplicates && user && defaultDeckId && (
+          {showDuplicates && user && deckVerified && defaultDeckId && (
             <DuplicatesSheet
               duplicates={duplicates}
               userId={user.id}
               deckId={defaultDeckId}
               t={t}
               onClose={() => setShowDuplicates(false)}
-              onMerged={() => fetchCards()}
+              onMerged={refreshAfterDeckMutation}
             />
           )}
 
@@ -2841,15 +2881,13 @@ function StatsContent() {
                     {!searchQuery.trim() && ((quickFilter === "mastered" || quickFilter === "weakWords") ? progressHasMore : (hasMoreCards || filteredCards.length > displayLimit)) && (
             <div className="mt-8 mb-12 flex justify-center">
               <button
-                disabled={cardsLoading || progressLoading}
+                disabled={cardsLoading || progressLoading || !deckVerified}
                 onClick={() => {
                   if (quickFilter === "mastered" || quickFilter === "weakWords") {
-                    setDisplayLimit(prev => prev + 30);
                     void fetchMoreProgressCards();
                   } else if (filteredCards.length > displayLimit) {
                     setDisplayLimit(prev => prev + 30);
                   } else {
-                    setDisplayLimit(prev => prev + 30);
                     void fetchCards(true);
                   }
                 }}
@@ -2863,7 +2901,13 @@ function StatsContent() {
 
         {/* ── Add Cards FAB ── */}
         <motion.button
-          onClick={() => setShowAddSheet(true)}
+          onClick={() => {
+            if (!deckVerified || !defaultDeckId) {
+              showAlert("No verified deck is available yet. Refresh Cards and try again.");
+              return;
+            }
+            setShowAddSheet(true);
+          }}
           whileTap={{ scale: 0.88 }}
           className="fixed bottom-24 right-5 z-[205] w-14 h-14 bg-indigo-600 text-white rounded-full shadow-xl shadow-indigo-300/50 flex items-center justify-center"
         >
@@ -2874,7 +2918,7 @@ function StatsContent() {
             </span>
           )}
         </motion.button>
-        {user?.id && defaultDeckId && (
+        {user?.id && deckVerified && defaultDeckId && (
           <AddWordsSheet
             userId={user.id}
             deckId={defaultDeckId}
@@ -2882,18 +2926,7 @@ function StatsContent() {
             blocklist={userBlocklist}
             open={showAddSheet}
             onClose={() => setShowAddSheet(false)}
-            onAdded={() => {
-              // A new deck link should replace the first page immediately rather
-              // than rely on the previous 45-second snapshot.
-              if (user?.id) {
-                _statsCardsCache = null;
-                try { localStorage.removeItem(cardsCacheKey(user.id)); } catch {}
-              }
-              setDisplayLimit(30);
-              setCardsSearchVersion(v => v + 1);
-              setProgressVersion(v => v + 1);
-              void fetchCards(false);
-            }}
+            onAdded={refreshAfterDeckMutation}
             onQueueCountChange={setPendingWordCount}
           />
         )}
