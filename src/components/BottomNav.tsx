@@ -80,7 +80,7 @@ function BottomNavInner() {
   const autoMiniViewport = useIsMiniViewport();
   const { isBusy } = useUploadGuard();
   const { showConfirm } = useAppAlert();
-  const { user, loading } = useAuth();
+  const { user, loading, profileName } = useAuth();
   const { friends, fetchFriends } = useFriendsContext();
   const [showQuickActions, setShowQuickActions] = useState(false);
   const [showAddCards, setShowAddCards] = useState(false);
@@ -88,7 +88,6 @@ function BottomNavInner() {
   const [defaultDeckId, setDefaultDeckId] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [blocklist, setBlocklist] = useState<string[]>([]);
-  const [username, setUsername] = useState("");
   const [avatar, setAvatar] = useState<string | null>(null);
   const [referralCode, setReferralCode] = useState<string | null>(null);
   const [streak, setStreak] = useState(0);
@@ -155,7 +154,7 @@ function BottomNavInner() {
       const [{ data: profile }, { data: weakCount }] = await Promise.all([
         supabase
           .from("profiles")
-          .select("is_admin, blocked_words, full_name, avatar_url, referral_code, streak_count, pending_words")
+          .select("is_admin, blocked_words, avatar_url, referral_code, streak_count, pending_words")
           .eq("id", user.id)
           .single(),
         supabase.rpc("count_weak_words", { p_today: todaySg }),
@@ -163,7 +162,6 @@ function BottomNavInner() {
       if (profile) {
         setIsAdmin(!!profile.is_admin);
         setBlocklist(profile.blocked_words || []);
-        setUsername(profile.full_name || "");
         setAvatar(profile.avatar_url);
         setReferralCode(profile.referral_code);
         setStreak(profile.streak_count || 0);
@@ -345,7 +343,7 @@ function BottomNavInner() {
         {showFriends && user?.id && (
           <SocialDock
             userId={user.id}
-            username={username}
+            username={profileName ?? ""}
             myStreak={streak}
             myAvatar={avatar}
             referralCode={referralCode}

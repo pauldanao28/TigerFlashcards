@@ -8,6 +8,8 @@ import { authedFetch } from "@/lib/authedFetch";
 import { supabase } from "@/lib/supabase";
 import { createCardsRequestGate, appendUniqueCards } from "@/lib/cardsRequests";
 import { useAuth } from "@/context/AuthContext";
+import { normalizeDisplayName } from "@/lib/profileName";
+import { readDeckHeader, saveDeckHeader, clearDeckHeader } from "@/lib/deckHeader";
 import { translations } from "@/lib/languages";
 import { useUploadGuard } from "@/context/UploadGuardContext";
 import { useAppAlert } from "@/context/AlertContext";
@@ -97,7 +99,9 @@ export default function StatsPage() {
 }
 
 function StatsContent() {
-  const { user } = useAuth();
+  const { user, profileName, rememberProfileName } = useAuth();
+  const displayProfileName = profileName || normalizeDisplayName(user?.user_metadata?.full_name) ||
+    normalizeDisplayName(user?.user_metadata?.name) || "Learner";
   const active = usePathname() === "/stats";
   const router = useRouter();
   const t = translations.en;
@@ -178,10 +182,11 @@ function StatsContent() {
   const progressRequestGate = useRef(createCardsRequestGate()).current;
   const verifiedDeckRef = useRef<string | null>(null);
   const forceFreshCardsRef = useRef(false);
-  const [defaultDeckId, setDefaultDeckId] = useState<string | null>(() => initialCache?.deckId ?? null);
-  const [deckTitle, setDeckTitle] = useState("Main Deck");
+  const [initialDeckHeader] = useState(() => user ? readDeckHeader(user.id, initialCache?.deckId) : null);
+  const [defaultDeckId, setDefaultDeckId] = useState<string | null>(() => initialCache?.deckId ?? initialDeckHeader?.deckId ?? null);
+  const [deckTitle, setDeckTitle] = useState(initialDeckHeader?.title ?? "Deck");
   const [isEditingTitle, setIsEditingTitle] = useState(false);
-  const [tempTitle, setTempTitle] = useState("");
+  const [tempTitle, setTempTitle] = useState(initialDeckHeader?.title ?? "");
   const [starterPacks, setStarterPacks] = useState<any[]>([]);
   const [ownedPacks, setOwnedPacks] = useState<string[]>([]);
   const [ownedPacksLoaded, setOwnedPacksLoaded] = useState(false);
@@ -196,7 +201,6 @@ function StatsContent() {
   >([]);
   const [isAdmin, setIsAdmin] = useState(false);
   const [isPremium, setIsPremium] = useState(false);
-  const [profileName, setProfileName] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState<string | null>(null); // non-null while editing
   const [nameError, setNameError] = useState<string | null>(null);
   const [nameSaving, setNameSaving] = useState(false);
@@ -294,6 +298,8 @@ function StatsContent() {
     if (!active || !user) return;
     let cancelled = false;
     const userId = user.id;
+    const deckController = new AbortController();
+    const deckTimeout = window.setTimeout(() => deckController.abort(), 12000);
     verifiedDeckRef.current = null;
     cardsRequestGate.cancel();
     setDeckVerified(false);
@@ -303,7 +309,11 @@ function StatsContent() {
 
     const cached = (_statsCardsCache?.userId === userId ? _statsCardsCache : null) ?? loadPersistedCardsCache(userId);
     const snapshot = cached && isCardsSnapshotValid(userId, cached) ? cached : null;
-    const displayedDeckId = snapshot?.deckId ?? defaultDeckId;
+    const header = readDeckHeader(userId, snapshot?.deckId);
+    const displayedDeckId = snapshot?.deckId ?? header?.deckId ?? defaultDeckId;
+    setDeckTitle(header?.title ?? "Deck");
+    setTempTitle(header?.title ?? "");
+    setIsEditingTitle(false);
     if (snapshot) {
       setCards(snapshot.cards);
       setDisplayLimit(30);
@@ -332,12 +342,13 @@ function StatsContent() {
     });
     void (async () => {
       try {
-        const deck = await fetchDefaultDeck();
+        const deck = await fetchDefaultDeck(deckController.signal);
         if (cancelled) return;
         if (!deck) {
           clearDeckSnapshot();
           setDefaultDeckId(null);
-          setDeckTitle("Main Deck");
+          clearDeckHeader(userId);
+          setDeckTitle("Deck");
           setTempTitle("");
           setCardsLoadError("No deck was found for this account.");
           setInitLoading(false);
@@ -347,8 +358,10 @@ function StatsContent() {
         if (displayedDeckId !== deck.id) clearDeckSnapshot();
         verifiedDeckRef.current = deck.id;
         setDefaultDeckId(deck.id);
-        setDeckTitle(deck.title);
-        setTempTitle(deck.title);
+        const title = typeof deck.title === "string" && deck.title.trim() ? deck.title : "Deck";
+        saveDeckHeader(userId, deck.id, title);
+        setDeckTitle(title);
+        setTempTitle(title);
         setDeckVerified(true);
       } catch (error) {
         if (cancelled) return;
@@ -359,11 +372,15 @@ function StatsContent() {
         setCardsLoadError(`Deck lookup failed${detail?.code ? ` (${detail.code})` : ""}: ${detail?.message ?? String(error)}`);
         setInitLoading(false);
         setSecondaryReady(true);
+      } finally {
+        window.clearTimeout(deckTimeout);
       }
     })();
 
     return () => {
       cancelled = true;
+      window.clearTimeout(deckTimeout);
+      deckController.abort();
       verifiedDeckRef.current = null;
       cardsRequestGate.cancel();
     };
@@ -425,7 +442,7 @@ function StatsContent() {
     const { data } = await supabase
       .from("profiles")
       .select(
-        "full_name, avatar_url, streak_count, max_streak, blocked_words, auto_play_jp, auto_play_en, sfx_enabled, swipe_only, imported_packs, is_admin, is_premium, referral_code, stats_visible_to_friends, daily_quests_enabled",
+        "avatar_url, streak_count, max_streak, blocked_words, auto_play_jp, auto_play_en, sfx_enabled, swipe_only, imported_packs, is_admin, is_premium, referral_code, stats_visible_to_friends, daily_quests_enabled",
       )
       .eq("id", user?.id)
       .abortSignal(AbortSignal.timeout(12000))
@@ -442,7 +459,6 @@ function StatsContent() {
       setOwnedPacksLoaded(true);
       setIsAdmin(data.is_admin);
       setIsPremium(data.is_premium ?? false);
-      setProfileName(data.full_name);
       setAvatarUrl(data.avatar_url ?? null);
       setReferralCode(data.referral_code ?? null);
       setStatsVisible(data.stats_visible_to_friends ?? true);
@@ -452,17 +468,17 @@ function StatsContent() {
 
   // Returns the deck id (or null if the user has none) so the caller can tell whether
   // there's a card fetch to wait for before revealing the page.
-  const fetchDefaultDeck = async () => {
+  const fetchDefaultDeck = async (signal: AbortSignal) => {
     if (!user) return null;
     // Avoid .single() on a default-only lookup: older accounts can have a
     // perfectly usable deck without is_default = true.
     const { data, error } = await supabase
       .from("decks")
-      .select("id, title, is_default")
+      .select("id, title")
       .eq("user_id", user.id)
       .order("is_default", { ascending: false })
       .limit(1)
-      .abortSignal(AbortSignal.timeout(12000));
+      .abortSignal(signal);
     if (error) throw error;
     return data?.[0] ?? null;
   };
@@ -532,15 +548,26 @@ function StatsContent() {
   const updateDeckTitle = async () => {
     if (!tempTitle.trim() || !deckVerified || !defaultDeckId || verifiedDeckRef.current !== defaultDeckId) return;
 
-    const { error } = await supabase
+    if (!user) return;
+    const userId = user.id;
+    const deckId = defaultDeckId;
+    const title = tempTitle.trim();
+    const { data, error } = await supabase
       .from("decks")
-      .update({ title: tempTitle.trim() })
-      .eq("id", defaultDeckId);
+      .update({ title })
+      .eq("id", deckId)
+      .eq("user_id", userId)
+      .select("id, title")
+      .maybeSingle();
 
-    if (error) {
+    if (error || !data) {
       showAlert("Failed to update deck name");
     } else {
-      setDeckTitle(tempTitle.trim());
+      // Do not write a stale rename into the active header after switching decks.
+      if (verifiedDeckRef.current !== deckId) return;
+      saveDeckHeader(userId, deckId, data.title);
+      setDeckTitle(data.title);
+      setTempTitle(data.title);
       setIsEditingTitle(false);
     }
   };
@@ -1168,7 +1195,6 @@ function StatsContent() {
   const saveUsername = async () => {
     if (!user || nameDraft == null) return;
     const next = nameDraft.trim();
-    if (next === profileName) return setNameDraft(null);
     const problem = validateUsername(nameDraft);
     if (problem) return setNameError(USERNAME_ERRORS[problem]);
     setNameSaving(true);
@@ -1177,7 +1203,7 @@ function StatsContent() {
       if (await isUsernameTaken(next, user.id)) return setNameError(USERNAME_ERRORS.taken);
       const { error } = await supabase.from("profiles").update({ full_name: next }).eq("id", user.id);
       if (error) return setNameError(error.code === "23505" ? USERNAME_ERRORS.taken : "Couldn't save. Try again.");
-      setProfileName(next);
+      rememberProfileName(user.id, next);
       setNameDraft(null);
     } catch {
       setNameError("Couldn't save. Try again.");
@@ -1427,11 +1453,11 @@ function StatsContent() {
             <div className="flex flex-col text-left">
               <h1
                 className={`
-  ${(profileName?.length || 10) > 12 ? "text-xl" : "text-3xl"} 
+  ${displayProfileName.length > 12 ? "text-xl" : "text-3xl"} 
   md:text-4xl font-black text-slate-800 italic uppercase tracking-tighter leading-none
 `}
               >
-                {profileName || user?.user_metadata?.full_name || ""}
+                {displayProfileName}
               </h1>
 
               <div className="flex items-center gap-1.5 mt-1.5">
@@ -2059,8 +2085,9 @@ function StatsContent() {
                     {deckTitle}
                   </h1>
                   <button
+                    disabled={!deckVerified || !defaultDeckId}
                     onClick={() => setIsEditingTitle(true)}
-                    className="shrink-0 mt-1 p-1.5 bg-slate-200/50 text-slate-400 rounded-lg hover:bg-indigo-100 hover:text-indigo-600 transition-all active:scale-90"
+                    className="disabled:opacity-40 shrink-0 mt-1 p-1.5 bg-slate-200/50 text-slate-400 rounded-lg hover:bg-indigo-100 hover:text-indigo-600 transition-all active:scale-90"
                     title="Rename Deck"
                   >
                     <svg
