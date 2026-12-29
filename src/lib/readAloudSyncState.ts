@@ -4,6 +4,8 @@ export const READ_ALOUD_SYNC_MAX_BYTES=256*1024;
 export type Practice={epoch:string;level:string;minutes:number;target:number;completed:number;understood:boolean;passage:ReadAloudSession["passage"];label:string};
 export type SyncState={version:1;active:string|null;shelf:string[];passages:Record<string,Practice>;tombstones:Record<string,string>;ackThrough:Record<string,number>};
 export type Observed={id:string;epoch:string;completed:number;target:number;understood:boolean;saved:boolean};
+export type LegacyOverlapChoice={expected:Observed;level:string;minutes:number;label:string;choice:"local"|"cloud"};
+export type LegacyResolution={expected:Observed|null;active:"local"|"cloud";reviewedRevision:number|null;overlaps:Record<string,LegacyOverlapChoice>};
 type ReviewRemove={kind:"remove";observed:Observed;tombstone:string;nextEpoch:string};
 type BasicSyncIntent=
   | {kind:"repeat";id:string;epoch:string}
@@ -15,7 +17,7 @@ type BasicSyncIntent=
   | {kind:"stop";expected:Observed}
   | {kind:"new";expected:Observed|null;id:string;practice:Practice}
   | {kind:"restart";observed:Observed;nextEpoch:string}
-  | {kind:"import";state:SyncState;resolution?:{expected:Observed|null;active:"local"|"cloud"}}
+  | {kind:"import";state:SyncState;resolution?:LegacyResolution}
   | {kind:"discard"};
 export type SyncIntent=BasicSyncIntent|{kind:"review";removals:ReviewRemove[];action:BasicSyncIntent};
 export type PendingIntent={device:string;seq:number;intent:SyncIntent};
@@ -63,11 +65,24 @@ export function observe(s:SyncState,id=s.active):Observed|null{
 }
 const equalObserved=(a:Observed|null,b:Observed|null)=>JSON.stringify(a)===JSON.stringify(b);
 function prune(s:SyncState){for(const id of Object.keys(s.passages))if(id!==s.active&&!s.shelf.includes(id))delete s.passages[id];}
-function mergeLegacy(existing:Practice,incoming:Practice):Practice{
-  const completed=Math.max(existing.completed,incoming.completed);
-  return {...existing,completed,target:Math.max(existing.target,completed),understood:existing.understood||incoming.understood};
+// Legacy sessions have no authoritative practice epoch. Even an equal count
+// may describe a reset on another device. Do not merge differing epochs or
+// progress; require an explicit choice for each overlapping passage.
+export function legacyOverlapIds(cloud:SyncState,legacy:SyncState):string[]{
+  return [...new Set([...legacy.shelf,...(legacy.active?[legacy.active]:[])])].filter(id=>{
+    const a=cloud.passages[id],b=legacy.passages[id];
+    return !!a&&!!b&&(a.epoch!==b.epoch||a.completed!==b.completed||a.target!==b.target||a.understood!==b.understood||a.level!==b.level||a.minutes!==b.minutes||a.label!==b.label);
+  });
 }
-export function applyIntent(current:SyncState,intent:SyncIntent):{state:SyncState;conflict:string|null}{
+export function observedLegacyChoice(s:SyncState,id:string,choice:"local"|"cloud"):LegacyOverlapChoice|null{
+  const expected=observe(s,id),p=s.passages[id];
+  return expected&&p?{expected,level:p.level,minutes:p.minutes,label:p.label,choice}:null;
+}
+function matchesLegacyChoice(s:SyncState,id:string,choice:LegacyOverlapChoice|undefined){
+  const p=s.passages[id];
+  return !!choice&&!!p&&(choice.choice==="local"||choice.choice==="cloud")&&equalObserved(observe(s,id),choice.expected)&&p.level===choice.level&&p.minutes===choice.minutes&&p.label===choice.label;
+}
+export function applyIntent(current:SyncState,intent:SyncIntent,baseRevision:number|null=null):{state:SyncState;conflict:string|null}{
   const s:SyncState=structuredClone(current);
   const conflict=(why:string)=>({state:current,conflict:why});
   const sameEpoch=(id:string,epoch:string)=>s.passages[id]?.epoch===epoch;
@@ -77,8 +92,8 @@ export function applyIntent(current:SyncState,intent:SyncIntent):{state:SyncStat
     case "review":{
       if(intent.removals.length>5)return conflict("Invalid removal review");
       let reviewed=current;
-      for(const removal of intent.removals){const r=applyIntent(reviewed,removal);if(r.conflict)return conflict(r.conflict);reviewed=r.state;}
-      const r=applyIntent(reviewed,intent.action);return r.conflict?conflict(r.conflict):r;
+      for(const removal of intent.removals){const r=applyIntent(reviewed,removal,baseRevision);if(r.conflict)return conflict(r.conflict);reviewed=r.state;}
+      const r=applyIntent(reviewed,intent.action,baseRevision);return r.conflict?conflict(r.conflict):r;
     }
     case "repeat":case "understood":case "target":{
       if(!sameEpoch(intent.id,intent.epoch))return conflict("Practice changed or was removed");
@@ -121,17 +136,20 @@ export function applyIntent(current:SyncState,intent:SyncIntent):{state:SyncStat
       p.epoch=intent.nextEpoch;p.completed=0;break;
     }
     case "import":{
-      // Legacy clocks cannot prove additive progress. Same passage uses max count;
-      // competing active drafts, removed IDs and cap exceedance remain pending.
-      const incoming=intent.state;
+      const incoming=intent.state,overlaps=legacyOverlapIds(s,incoming);
       const competing=!!s.active&&!!incoming.active&&s.active!==incoming.active;
-      if(competing&&(!intent.resolution||!equalObserved(observe(s),intent.resolution.expected)))return conflict("Different active drafts; review before importing");
-      for(const id of [...incoming.shelf,...(incoming.active?[incoming.active]:[])]){
+      const reviewed=intent.resolution;
+      if(reviewed&&reviewed.reviewedRevision!==baseRevision)return conflict("Account changed after legacy review; review the latest version");
+      if(competing&&(!reviewed||!equalObserved(observe(s),reviewed.expected)))return conflict("Different active drafts; review before importing");
+      if(overlaps.some(id=>!matchesLegacyChoice(s,id,reviewed?.overlaps?.[id])))return conflict("Local and account practice progress or epoch differ; review each passage");
+      for(const id of new Set([...incoming.shelf,...(incoming.active?[incoming.active]:[])])){
         if(s.tombstones[id])return conflict("Legacy passage was removed on another device");
-        s.passages[id]=s.passages[id]?mergeLegacy(s.passages[id],incoming.passages[id]):incoming.passages[id];
+        // Selecting local explicitly replaces the exact reviewed account
+        // practice, including its epoch; selecting cloud never revives old counts.
+        if(!s.passages[id]||reviewed?.overlaps?.[id]?.choice==="local")s.passages[id]=structuredClone(incoming.passages[id]);
       }
       for(const id of incoming.shelf)if(!s.shelf.includes(id)){if(s.shelf.length>=5)return conflict("Shelf is full; review local backup");s.shelf.push(id);}
-      if(!s.active||competing&&intent.resolution?.active==="local")s.active=incoming.active;
+      if(!s.active||competing&&reviewed?.active==="local")s.active=incoming.active;
       prune(s);break;
     }
     default:return conflict("Unknown local Read Aloud operation");
@@ -139,14 +157,14 @@ export function applyIntent(current:SyncState,intent:SyncIntent):{state:SyncStat
   return syncBytes(s)>READ_ALOUD_SYNC_MAX_BYTES?conflict("Sync payload is too large; local work retained"):{state:s,conflict:null};
 }
 // Advance only contiguous accepted intents; duplicates are already acknowledged.
-export function replaySyncIntents(initial:SyncState,queue:PendingIntent[]):{state:SyncState;accepted:number;conflict:string|null}{
+export function replaySyncIntents(initial:SyncState,queue:PendingIntent[],baseRevision:number|null=null):{state:SyncState;accepted:number;conflict:string|null}{
   let state=initial,accepted=0;
   for(const op of queue){
     if(!tokenOk(op.device)||!positive(op.seq))return {state,accepted,conflict:"Invalid sync operation"};
     const ack=state.ackThrough[op.device]??0;
     if(op.seq<=ack){accepted++;continue;}
     if(op.seq!==ack+1)return {state,accepted,conflict:"Missing local operation; review required"};
-    const next=applyIntent(state,op.intent);
+    const next=applyIntent(state,op.intent,baseRevision);
     if(next.conflict)return {state,accepted,conflict:next.conflict};
     const proposed={...next.state,ackThrough:{...next.state.ackThrough,[op.device]:op.seq}};
     if(syncBytes(proposed)>READ_ALOUD_SYNC_MAX_BYTES)return {state,accepted,conflict:"Sync payload is too large; local work retained"};

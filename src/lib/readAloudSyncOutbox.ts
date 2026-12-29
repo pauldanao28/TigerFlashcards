@@ -63,11 +63,13 @@ export function acknowledgeOutbox(current:Outbox,row:SyncRow|null):Outbox{
     legacyAcknowledged:current.legacyAcknowledged||acknowledged.some(op=>op.intent.kind==="import")};
 }
 export function optimisticSyncView(current:Outbox,empty:SyncState){
-  return replaySyncIntents(current.confirmed?.state??empty,current.pending);
+  return replaySyncIntents(current.confirmed?.state??empty,current.pending,current.confirmed?.revision??null);
 }
 
 export function replaceBlockedIntent(current:Outbox,expected:PendingIntent,replacement:SyncIntent):Outbox{
   const first=current.pending[0],ack=current.confirmed?.state.ackThrough[current.device]??0;
+  const reviewed=replacement.kind==="review"?replacement.action:replacement;
+  if(reviewed.kind==="import"&&reviewed.resolution&&reviewed.resolution.reviewedRevision!==(current.confirmed?.revision??null))throw Error("Account changed after legacy review; review latest");
   if(!first||first.device!==current.device||first.seq!==ack+1||JSON.stringify(first)!==JSON.stringify(expected))throw Error("Pending change no longer matches; review latest");
   return {...current,reviewBackups:[...(current.reviewBackups??[]),first],pending:[{...first,intent:replacement},...current.pending.slice(1)]};
 }

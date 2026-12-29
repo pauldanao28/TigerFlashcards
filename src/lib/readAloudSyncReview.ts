@@ -1,15 +1,23 @@
-import {applyIntent,observe,type SyncIntent,type SyncState,type PendingIntent,type Practice} from "./readAloudSyncState";
-export function reviewAction(state:SyncState,op:PendingIntent,removeIds:string[],prefer:"local"|"cloud"):SyncIntent|null{
+import {applyIntent,observe,legacyOverlapIds,observedLegacyChoice,type LegacyOverlapChoice,type SyncIntent,type SyncState,type PendingIntent,type Practice} from "./readAloudSyncState";
+export function reviewAction(state:SyncState,op:PendingIntent,removeIds:string[],prefer:"local"|"cloud",choices:Record<string,"local"|"cloud">={},revision:number|null=null):SyncIntent|null{
   const original=op.intent.kind==="review"?op.intent.action:op.intent;
   let preview=state;
   const removals=removeIds.map(id=>{const observed=observe(preview,id);return observed?{kind:"remove" as const,observed,tombstone:crypto.randomUUID(),nextEpoch:crypto.randomUUID()}:null;});
   if(removals.some(x=>!x))return null;
   const exact=removals.filter((x):x is NonNullable<typeof x>=>!!x);
-  for(const removal of exact){const r=applyIntent(preview,removal);if(r.conflict)return null;preview=r.state;}
+  for(const removal of exact){const r=applyIntent(preview,removal,revision);if(r.conflict)return null;preview=r.state;}
   let action:Exclude<SyncIntent,{kind:"review"}>;
   switch(original.kind){
     case "new":action={...original,expected:observe(preview)};break;
-    case "import":action={...original,resolution:{expected:observe(preview),active:prefer}};break;
+    case "import":{
+      const overlaps:Record<string,LegacyOverlapChoice>={};
+      for(const id of legacyOverlapIds(preview,original.state)){
+        const selected=choices[id];
+        if(selected!=="local"&&selected!=="cloud")return null;
+        const choice=observedLegacyChoice(preview,id,selected);if(!choice)return null;overlaps[id]=choice;
+      }
+      action={...original,resolution:{expected:observe(preview),active:prefer,reviewedRevision:revision,overlaps}};break;
+    }
     case "save": {
       const p=preview.passages[original.id]??original.practice;
       if(!p)return null;
@@ -22,7 +30,7 @@ export function reviewAction(state:SyncState,op:PendingIntent,removeIds:string[]
     default:return null; // Never retarget an old-epoch repeat or restart automatically.
   }
   const result:SyncIntent=exact.length?{kind:"review",removals:exact,action}:action;
-  return applyIntent(state,result).conflict?null:result;
+  return applyIntent(state,result,revision).conflict?null:result;
 }
 export function conflictPassage(op:PendingIntent):Practice|null{
   const i=op.intent.kind==="review"?op.intent.action:op.intent;

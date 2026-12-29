@@ -7,8 +7,8 @@ import {mutateOutbox} from "./readAloudSyncOutbox";
 import {legacyToSyncState,readLegacyBackup} from "./readAloudSyncLegacy";
 import {emptySyncState,type SyncState,type PendingIntent,type SyncIntent} from "./readAloudSyncState";
 type Coordinator=ReturnType<typeof createReadAloudCoordinator>;
-type View={state:SyncState;status:SyncStatus;conflict:string|null;pending:PendingIntent[];blocked?:PendingIntent;ready:boolean};
-const initial=():View=>({state:emptySyncState(),status:"local",conflict:null,pending:[],ready:false});
+type View={state:SyncState;status:SyncStatus;conflict:string|null;pending:PendingIntent[];blocked?:PendingIntent;revision:number|null;ready:boolean};
+const initial=():View=>({state:emptySyncState(),status:"local",conflict:null,pending:[],revision:null,ready:false});
 export function useReadAloudSync(userId:string){
   const [view,setView]=useState(initial);
   const latest=useRef<View>(view);
@@ -63,10 +63,16 @@ export function useReadAloudSync(userId:string){
         const legacy=stored.legacyQueued?emptySyncState():await legacyToSyncState(backup);
         if(!live())return;
         const instance=createReadAloudCoordinator({userId,api:createReadAloudSupabaseTransport(userId,live,revoked.signal),local,isCurrent:live,online:()=>navigator.onLine,
-          onState:(state,status,conflict,pending,blocked)=>publish({state,status,conflict,pending,blocked,ready:booted})});
+          onState:(state,status,conflict,pending,blocked,revision)=>publish({state,status,conflict,pending,blocked,revision:revision??null,ready:booted})});
         coordinator.current=instance;
-        await instance.initialize(backup,legacy);
-        if(live()){booted=true;publish({...latest.current,ready:true});}
+        // Mark ready after the durable local transaction, before the network read.
+        // Existing local practice and pending intents stay usable during slow sync.
+        await instance.initialize(backup,legacy,current=>{
+          // A brand-new empty device must still discover any account passage
+          // before offering Generate; a durable cache/pending work can open now.
+          if(live()&&(current.confirmed!==undefined||current.pending.length>0))booted=true;
+        });
+        if(live()&&!booted){booted=true;publish({...latest.current,ready:true});}
       }catch{
         if(generation.current===gen&&!revoked.signal.aborted)publish({...initial(),status:"error",conflict:"Read Aloud data could not be opened. Existing local passages are retained. Retry when ready."});
       }

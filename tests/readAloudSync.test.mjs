@@ -47,11 +47,23 @@ test("five saved cap and different active local draft remain unresolved without 
  assert.ok(applyIntent(s,{kind:"import",state:legacy}).conflict);
  assert.equal(s.shelf.length,5);
 });
-test("legacy merge uses max not sum, never drops current target below observed count",async()=>{
- const {s,id,p}=await fresh(),legacy=structuredClone(s);s.passages[id].completed=2;legacy.passages[id].completed=3;legacy.passages[id].target=4;
- const result=applyIntent(s,{kind:"import",state:legacy});
- assert.equal(result.state.passages[id].completed,3);assert.equal(result.state.passages[id].target,5);
- assert.equal(result.state.passages[id].epoch,p.epoch);
+test("overlapping legacy target/count/epoch requires per-passage explicit review, never max-merges",async()=>{
+ const {s,id,p}=await fresh(),legacy=structuredClone(s);s.passages[id].completed=0;s.passages[id].target=5;s.passages[id].epoch=token(91);
+ legacy.passages[id].completed=4;legacy.passages[id].target=8;
+ const pending=op(deviceA,1,{kind:"import",state:legacy});
+ assert.ok(applyIntent(s,pending.intent,7).conflict);
+ assert.equal(reviewAction(s,pending,[],"cloud",{},7),null);
+ const keepCloud=reviewAction(s,pending,[],"cloud",{[id]:"cloud"},7);
+ const useLocal=reviewAction(s,pending,[],"local",{[id]:"local"},7);
+ assert.equal(applyIntent(s,keepCloud,7).state.passages[id].completed,0);
+ assert.equal(applyIntent(s,keepCloud,7).state.passages[id].target,5);
+ assert.equal(applyIntent(s,keepCloud,7).state.passages[id].epoch,token(91));
+ assert.equal(applyIntent(s,useLocal,7).state.passages[id].completed,4);
+ assert.equal(applyIntent(s,useLocal,7).state.passages[id].target,8);
+ assert.equal(applyIntent(s,useLocal,7).state.passages[id].epoch,legacy.passages[id].epoch);
+ assert.ok(applyIntent(s,useLocal,8).conflict);
+ const changed=structuredClone(s);changed.passages[id].completed=1;
+ assert.ok(applyIntent(changed,useLocal,7).conflict);
 });
 test("cloud validation validates content hash and payload shape; max-duration six passage fixture is within bound",async()=>{
  const s=emptySyncState();
@@ -174,6 +186,59 @@ test("delayed account read and revocation never publishes previous-account state
  assert.equal(published.length,count);assert.equal(localWrites,0);assert.equal(local.confirmed,undefined);sync.close();
 });
 
+
+test("durable local cache becomes ready and permits local actions before delayed cloud read settles",async()=>{
+ const {s,id,p}=await fresh();let reads=0,writes=0,release,ready=false,last,remote={revision:1,state:s};
+ let local={userId:"account",device:deviceA,nextSeq:1,confirmed:remote,pending:[],legacyQueued:true,legacyAcknowledged:true,lastReadAt:0};
+ const api={read:()=>{reads++;return new Promise(resolve=>release=()=>resolve({...remote,schema_version:1}))},insert:async()=>{throw Error("unexpected")},update:async(rev,state)=>{writes++;remote={revision:rev+1,state};return rev+1}};
+ const sync=createReadAloudCoordinator({userId:"account",api,local:async fn=>{local=fn(local);return local},isCurrent:()=>true,online:()=>true,onState:(state,status)=>{last={state,status,ready}}});
+ const opening=sync.initialize({activeRaw:null,shelfRaw:null},emptySyncState(),()=>{ready=true;});
+ await new Promise(resolve=>setImmediate(resolve));assert.equal(reads,1);assert.equal(last.ready,true);assert.equal(last.state.active,id);
+ assert.equal(await sync.mutate({kind:"repeat",id,epoch:p.epoch}),true);
+ assert.equal(await sync.mutate({kind:"target",id,epoch:p.epoch,target:8}),true);
+ assert.equal(last.state.passages[id].completed,1);assert.equal(last.state.passages[id].target,8);assert.equal(writes,0);assert.equal(reads,1);
+ release();await opening;assert.equal(last.state.passages[id].completed,1);
+ await sync.refresh(true);assert.equal(writes,1);assert.equal(reads,1);assert.equal(remote.state.passages[id].target,8);assert.equal(local.pending.length,0);sync.close();
+});
+test("local-first legacy actions stay queued through delayed overlapping reset; explicit local choice preserves both",async()=>{
+ const {s,id,p}=await fresh(),legacy=structuredClone(s);legacy.passages[id].completed=4;legacy.passages[id].target=8;s.passages[id].completed=0;s.passages[id].epoch=token(99);
+ let reads=0,writes=0,release,ready=false,last,remote={revision:3,state:s};
+ let local={userId:"account",device:deviceA,nextSeq:1,confirmed:undefined,pending:[],legacyQueued:false,legacyAcknowledged:false};
+ const api={read:()=>{reads++;return new Promise(resolve=>release=()=>resolve({...remote,schema_version:1}))},insert:async()=>{throw Error("unexpected")},update:async(rev,state)=>{writes++;remote={revision:rev+1,state};return rev+1}};
+ const sync=createReadAloudCoordinator({userId:"account",api,local:async fn=>{local=fn(local);return local},isCurrent:()=>true,online:()=>true,onState:(state,status,conflict,pending,blocked,revision)=>{last={state,status,conflict,pending,blocked,revision,ready}}});
+ const opening=sync.initialize({activeRaw:"legacy backup",shelfRaw:null},legacy,()=>{ready=true;});
+ await new Promise(resolve=>setImmediate(resolve));assert.equal(last.ready,true);assert.equal(last.state.passages[id].target,8);
+ assert.equal(await sync.mutate({kind:"repeat",id,epoch:legacy.passages[id].epoch}),true);assert.equal(last.state.passages[id].completed,5);assert.equal(writes,0);
+ release();await opening;assert.equal(last.status,"review");assert.equal(last.state.passages[id].completed,0);assert.equal(last.pending.length,2);
+ assert.equal(local.legacyBackup.activeRaw,"legacy backup");assert.equal(last.revision,3);
+ const reviewed=reviewAction(last.state,last.blocked,[],"local",{[id]:"local"},last.revision);assert.ok(reviewed);
+ await sync.resolve(last.blocked,reviewed);assert.equal(writes,1);assert.equal(remote.state.passages[id].completed,5);assert.equal(remote.state.passages[id].target,8);assert.equal(local.pending.length,0);sync.close();
+});
+test("keeping cloud reset leaves old-epoch repeat conflict pending; no resurrection",async()=>{
+ const {s,id,p}=await fresh(),legacy=structuredClone(s);legacy.passages[id].completed=4;legacy.passages[id].target=8;s.passages[id].epoch=token(98);s.passages[id].completed=0;
+ const pending=op(deviceA,1,{kind:"import",state:legacy}),reviewed=reviewAction(s,pending,[],"cloud",{[id]:"cloud"},3);
+ const result=replaySyncIntents(s,[{...pending,intent:reviewed},op(deviceA,2,{kind:"repeat",id,epoch:legacy.passages[id].epoch})],3);
+ assert.equal(result.accepted,1);assert.ok(result.conflict);assert.equal(result.state.passages[id].completed,0);assert.equal(result.state.passages[id].target,5);
+});
+test("legacy review is fenced to exact account revision even when CAS loses a race",async()=>{
+ const {s,id}=await fresh(),legacy=structuredClone(s);legacy.passages[id].target=8;legacy.passages[id].epoch=token(77);
+ const pending=op(deviceA,1,{kind:"import",state:legacy}),reviewed=reviewAction(s,pending,[],"local",{[id]:"local"},5);
+ let writes=0,reads=0;const changed=structuredClone(s);changed.passages[id].completed=1;
+ const api={read:async()=>{reads++;return {schema_version:1,revision:6,state:changed}},insert:async()=>{throw Error("unexpected")},update:async()=>{writes++;return null}};
+ const result=await flushReadAloudIntents(api,{revision:5,state:s},[{...pending,intent:reviewed}],()=>true);
+ assert.equal(writes,1);assert.equal(reads,1);assert.equal(result.accepted,0);assert.ok(result.conflict);assert.equal(result.row.state.passages[id].completed,1);
+});
+test("auth swap during delayed local-first read retains durable local actions but never publishes remote",async()=>{
+ const {s,id,p}=await fresh();let live=true,release,ready=false,last,writes=0,publications=0;
+ let local={userId:"account",device:deviceA,nextSeq:1,confirmed:{revision:1,state:s},pending:[],legacyQueued:true,legacyAcknowledged:true,lastReadAt:0};
+ const api={read:()=>new Promise(resolve=>release=()=>resolve({schema_version:1,revision:2,state:s})),insert:async()=>{writes++;return 1},update:async()=>{writes++;return 2}};
+ const sync=createReadAloudCoordinator({userId:"account",api,local:async fn=>{local=fn(local);return local},isCurrent:()=>live,online:()=>true,onState:(state)=>{last=state;publications++;}});
+ const opening=sync.initialize({activeRaw:null,shelfRaw:null},emptySyncState(),()=>{ready=true;});
+ await new Promise(resolve=>setImmediate(resolve));assert.equal(ready,true);
+ await sync.mutate({kind:"repeat",id,epoch:p.epoch});assert.equal(last.passages[id].completed,1);
+ live=false;const before=publications;release();await opening;
+ assert.equal(publications,before);assert.equal(local.pending.length,1);assert.equal(local.confirmed.revision,1);assert.equal(writes,0);sync.close();
+});
 test("actual Read Aloud entry wiring keeps explicit generation, auth revocation, account-local writes and batched sync",()=>{
  const ui=readFileSync(new URL("../src/components/ReadingAloudDrill.tsx",import.meta.url),"utf8");
  const hook=readFileSync(new URL("../src/lib/useReadAloudSync.ts",import.meta.url),"utf8");
@@ -186,6 +251,10 @@ test("actual Read Aloud entry wiring keeps explicit generation, auth revocation,
  assert.ok(hook.includes('supabase.auth.onAuthStateChange(accountEvent)'));assert.ok(hook.includes('event==="SIGNED_OUT"'));
  assert.ok(hook.includes('revoked.abort()'));assert.ok(hook.includes('mutateOutbox(userId'));
  assert.ok(hook.includes('stored.legacyQueued?emptySyncState():await legacyToSyncState(backup)'));
+ assert.ok(hook.includes('if(live()&&(current.confirmed!==undefined||current.pending.length>0))booted=true'));
+ assert.ok(coordinator.includes('guard();onLocalReady?.(current);publish(current)'));
+ assert.ok(ui.includes('legacyOverlapIds(view.state,conflictIntent.state)'));
+ assert.ok(ui.includes('overlapIds.some(id=>!overlapChoices[id])'));
  assert.ok(coordinator.includes('SYNC_READ_TTL=180_000, SYNC_DELAY=30_000, SYNC_MAX_DELAY=60_000'));
  assert.ok(coordinator.includes('if(accepted)arm()'));
 });

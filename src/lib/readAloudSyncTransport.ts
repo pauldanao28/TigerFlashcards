@@ -31,7 +31,7 @@ export async function flushReadAloudIntents(api:SyncTransport,initial:SyncRow|nu
   for(let attempt=0;attempt<3;attempt++){
     guard();
     const before=row?.state??emptySyncState();
-    const replay=replaySyncIntents(before,queue);
+    const replay=replaySyncIntents(before,queue,row?.revision??null);
     // Existing watermarks may acknowledge all queued work even after a lost response.
     if(replay.state===before)return {row,accepted:replay.accepted,conflict:replay.conflict};
     const validated=await parseSyncState(replay.state);

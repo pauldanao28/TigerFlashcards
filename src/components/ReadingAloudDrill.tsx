@@ -8,7 +8,7 @@ import { useAppAlert } from "@/context/AlertContext";
 import { READ_LEVELS, parseReadAloudPassage, READ_ALOUD_SHELF_CAP, readAloudPassageKey, type SavedReadAloud } from "@/lib/readAloudSession";
 import { useReadAloudSync } from "@/lib/useReadAloudSync";
 import { syncSnapshot } from "@/lib/readAloudSyncLegacy";
-import { observe, passageId, type SyncIntent, type Practice } from "@/lib/readAloudSyncState";
+import { observe, passageId, legacyOverlapIds, type SyncIntent, type Practice } from "@/lib/readAloudSyncState";
 import { reviewAction, conflictPassage } from "@/lib/readAloudSyncReview";
 
 const durations = Array.from({ length: 5 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} min` }));
@@ -25,12 +25,22 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const [level,setLevel]=useState("N4"),[minutes,setMinutes]=useState(2),[target,setTarget]=useState(5),[topic,setTopic]=useState("");
   const [generating,setGenerating]=useState(false),[error,setError]=useState(""),[showMeaning,setShowMeaning]=useState(false);
   const [generatedRecovery,setGeneratedRecovery]=useState<{id:string;practice:Practice}|null>(null);
-  const [reviewRemovals,setReviewRemovals]=useState<string[]>([]),[reviewPreference,setReviewPreference]=useState<"local"|"cloud">("cloud"),[resolving,setResolving]=useState(false);
+  const [resolving,setResolving]=useState(false);
+  // Selections belong only to the exact reviewed row and pending intent. A
+  // remote revision or another tab replacing this intent clears the choices.
+  const reviewKey=JSON.stringify([view.revision,view.blocked]);
+  type ReviewSelection={key:string;removals:string[];preference:"local"|"cloud";choices:Record<string,"local"|"cloud">};
+  const emptyReview=():ReviewSelection=>({key:reviewKey,removals:[],preference:"cloud",choices:{}});
+  const [reviewSelection,setReviewSelection]=useState<ReviewSelection>(emptyReview);
+  const currentSelection=reviewSelection.key===reviewKey?reviewSelection:emptyReview();
+  const reviewRemovals=currentSelection.removals,reviewPreference=currentSelection.preference,overlapChoices=currentSelection.choices;
+  const setReviewRemovals=(fn:(previous:string[])=>string[])=>setReviewSelection(v=>{const next=v.key===reviewKey?v:emptyReview();return {...next,removals:fn(next.removals)};});
+  const setReviewPreference=(preference:"local"|"cloud")=>setReviewSelection(v=>({...((v.key===reviewKey)?v:emptyReview()),preference}));
+  const chooseOverlap=(id:string,choice:"local"|"cloud")=>setReviewSelection(v=>{const next=v.key===reviewKey?v:emptyReview();return {...next,choices:{...next.choices,[id]:choice}};});
   const {showConfirm}=useAppAlert();
   const ready=view.ready&&!view.blocked&&view.status!=="review"&&(view.status!=="error"||!!view.state.active||view.state.shelf.length>0);
   const activeId=view.state.active;
   useEffect(()=>{setShowMeaning(false);setTopic("");if(session){setLevel(session.level);setMinutes(session.minutes);setTarget(session.target);}},[activeId]);
-  useEffect(()=>{setReviewRemovals([]);setReviewPreference("cloud");},[view.blocked?.device,view.blocked?.seq]);
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;pending.current?.abort();pending.current=null;}},[]);
   useEffect(()=>{if(!view.ready&&pending.current){pending.current.abort();pending.current=null;setGenerating(false);}},[view.ready]);
   const current=()=>sync.latest.current.state;
@@ -110,8 +120,10 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     if(alive.current)onClose();
   }
   async function resolveConflict(discard:boolean){
-    const reviewed=sync.latest.current,op=reviewed.blocked;if(!op||resolving)return;
-    const replacement=discard?{kind:"discard" as const}:reviewAction(reviewed.state,op,reviewRemovals,reviewPreference);
+    const reviewed=view,op=reviewed.blocked;if(!op||resolving)return;
+    const latest=sync.latest.current;
+    if(latest.revision!==reviewed.revision||JSON.stringify(latest.blocked)!==JSON.stringify(op)){setShelfMessage("Account practice changed. Review the latest version first.");return;}
+    const replacement=discard?{kind:"discard" as const}:reviewAction(reviewed.state,op,reviewRemovals,reviewPreference,overlapChoices,reviewed.revision);
     if(!replacement){setShelfMessage("This change still conflicts. Choose a different resolution or keep the local backup.");return;}
     const reviewedIntent=op.intent.kind==="review"?op.intent.action:op.intent;
     const active=observe(reviewed.state);
@@ -130,6 +142,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const conflictDraft=view.blocked?conflictPassage(view.blocked):null;
   const conflictIntent=view.blocked?.intent.kind==="review"?view.blocked.intent.action:view.blocked?.intent;
   const conflictKind=conflictIntent?.kind;
+  const overlapIds=conflictIntent?.kind==="import"?legacyOverlapIds(view.state,conflictIntent.state):[];
   return <div className="fixed inset-0 z-[250] overflow-y-auto bg-slate-50">
     <div className="mx-auto max-w-xl px-5 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(4rem,env(safe-area-inset-bottom))]">
       <header className="flex items-center justify-between">
@@ -147,9 +160,19 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
         <p className="text-sm text-slate-700">Your account has a different or newer practice. Nothing has been silently replaced. Review the current passage below and the pending change here.</p>
         {conflictDraft&&<details className="rounded-xl border bg-white p-3"><summary className="font-bold">Pending passage · {conflictDraft.completed}/{conflictDraft.target} reads</summary><p lang="ja" className="mt-2 whitespace-pre-wrap break-words text-sm">{conflictDraft.passage.text}</p><p className="mt-2 whitespace-pre-wrap break-words text-xs text-slate-600">{conflictDraft.passage.meaning}</p></details>}
         {conflictIntent?.kind==="import"&&conflictIntent.state.shelf.length>0&&<details className="rounded-xl border bg-white p-3"><summary className="font-bold">Local saved passages ({conflictIntent.state.shelf.length})</summary>{conflictIntent.state.shelf.map(id=><p key={id} className="mt-2 text-sm">{conflictIntent.state.passages[id].label} · {conflictIntent.state.passages[id].completed}/{conflictIntent.state.passages[id].target} reads</p>)}</details>}
-        {conflictKind==="import"&&<fieldset className="space-y-2 text-sm"><legend className="font-bold">Which active practice should remain?</legend><label className="block"><input type="radio" checked={reviewPreference==="cloud"} onChange={()=>setReviewPreference("cloud")}/> Keep the current account practice (local backup retained)</label><label className="block"><input type="radio" checked={reviewPreference==="local"} onChange={()=>setReviewPreference("local")}/> Use the local active practice (replaces current unsaved draft)</label></fieldset>}
+        {conflictIntent?.kind==="import"&&overlapIds.length>0&&<section className="space-y-3">
+          <p className="text-sm font-bold text-amber-900">Choose the practice version for each matching passage</p>
+          <p className="text-xs text-slate-700">Local progress could be from before an account restart. Counts, goal and understanding are not combined automatically. Your original device backup remains.</p>
+          {overlapIds.map(id=>{const local=conflictIntent.state.passages[id],cloud=view.state.passages[id];return <fieldset className="space-y-2 rounded-xl border bg-white p-3 text-sm" key={id}>
+            <legend className="font-bold">{cloud.label}</legend>
+            <label className="flex items-start gap-2"><input type="radio" name={"legacy-"+id} checked={overlapChoices[id]==="cloud"} onChange={()=>chooseOverlap(id,"cloud")}/><span>Keep account: {cloud.completed}/{cloud.target} reads · {cloud.understood?"Understood":"Not yet understood"}</span></label>
+            <label className="flex items-start gap-2"><input type="radio" name={"legacy-"+id} checked={overlapChoices[id]==="local"} onChange={()=>chooseOverlap(id,"local")}/><span>Use device: {local.completed}/{local.target} reads · {local.understood?"Understood":"Not yet understood"}</span></label>
+            {local.epoch!==cloud.epoch&&<p className="text-xs text-amber-800">Practice history differs; the account may have been restarted.</p>}
+          </fieldset>;})}
+        </section>}
+        {conflictIntent?.kind==="import"&&view.state.active&&conflictIntent.state.active&&view.state.active!==conflictIntent.state.active&&<fieldset className="space-y-2 text-sm"><legend className="font-bold">Which active practice should remain?</legend><label className="block"><input type="radio" checked={reviewPreference==="cloud"} onChange={()=>setReviewPreference("cloud")}/> Keep the current account practice (local backup retained)</label><label className="block"><input type="radio" checked={reviewPreference==="local"} onChange={()=>setReviewPreference("local")}/> Use the local active practice (replaces current unsaved draft)</label></fieldset>}
         {(conflictKind==="save"||conflictKind==="import")&&view.state.shelf.length>0&&<fieldset className="space-y-2 text-sm"><legend className="font-bold">If the shelf is full, select passages to explicitly remove</legend>{view.state.shelf.map(id=><label key={id} className="flex gap-2"><input type="checkbox" checked={reviewRemovals.includes(id)} onChange={e=>setReviewRemovals(v=>e.target.checked?[...v,id]:v.filter(x=>x!==id))}/><span>{view.state.passages[id].label} · {view.state.passages[id].completed}/{view.state.passages[id].target}</span></label>)}</fieldset>}
-        <div className="flex flex-wrap gap-2"><button type="button" disabled={resolving} onClick={()=>void resolveConflict(false)} className="rounded-xl bg-indigo-600 px-3 py-2 text-sm font-bold text-white disabled:opacity-50">Apply reviewed change</button><button type="button" disabled={resolving} onClick={()=>void resolveConflict(true)} className="rounded-xl border bg-white px-3 py-2 text-sm font-bold text-rose-700 disabled:opacity-50">Discard pending change</button></div>
+        <div className="flex flex-wrap gap-2"><button type="button" disabled={resolving||overlapIds.some(id=>!overlapChoices[id])} onClick={()=>void resolveConflict(false)} className="rounded-xl bg-indigo-600 px-3 py-2 text-sm font-bold text-white disabled:opacity-50">Apply reviewed change</button><button type="button" disabled={resolving} onClick={()=>void resolveConflict(true)} className="rounded-xl border bg-white px-3 py-2 text-sm font-bold text-rose-700 disabled:opacity-50">Discard pending change</button></div>
       </section>}
       <div className="mt-4 flex flex-wrap items-center gap-2">
         <button type="button" aria-expanded={showShelf} disabled={generating} onClick={() => {setShowShelf(value => !value);setShelfMessage("");}} className="rounded-xl border bg-white px-3 py-2 text-sm font-bold text-indigo-700 disabled:opacity-50">
