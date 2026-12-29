@@ -1,6 +1,10 @@
 "use client";
 import { useRoutinePractice } from "@/context/RoutineTimeContext";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
+import { useAuth } from "@/context/AuthContext";
+import { readWeakRescueProgress, readWeakRescueRecurring, saveWeakRescueRound, flushWeakRescueRounds, countPendingRescueRounds, invalidateRescueRoundHistory, WEAK_RESCUE_UPDATED, type RescueProgressView, type RecurringMistake } from "@/lib/weakRescueClient";
+import { finalizeRescueRound, normalizeRescueChoice } from "@/lib/weakRescueProgress";
+import { studyGoalDay } from "@/lib/dailyStudyGoal";
 import { supabase } from "@/lib/supabase";
 import {signalWeakWordsMutation} from "@/lib/activityReads";
 import { motion, AnimatePresence } from "framer-motion";
@@ -15,19 +19,12 @@ import { useWordLookup } from "@/hooks/useWordLookup";
 import type { KanjiMnemonic } from "@/lib/types";
 
 const POOL_SIZE = 10;
-// Same threshold (and cleared_at exclusion) as Cards' "Struggling Today" and
-// count_weak_words, so this pool and that badge always agree on the same number.
+// Cards’ raw daily struggle threshold stays unchanged; rescue availability
+// additionally excludes the words from actual completed rounds.
 const DAILY_STRUGGLE_THRESHOLD = 3;
 
-// Completed rescue-quiz words are excluded from later rounds on the same Singapore day.
-// This is device-local and does not alter the original daily failure history.
-const completedKey = (userId: string, date: string) => `flashkado-rescue-completed-${userId}-${date}`;
-const singaporeDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-const readCompleted = (userId: string, date: string): Set<string> => {
-  try { return new Set(JSON.parse(localStorage.getItem(completedKey(userId, date)) || "[]") as string[]); }
-  catch { return new Set(); }
-};
-
+const singaporeDay = studyGoalDay;
+type ActiveRescueRound={account:string;id:string;startedAt:number;day:string;answered:{cardId:string;wrongChoice?:string}[];sealed?:boolean};
 
 interface ScoreDir { pass: number; fail: number; total: number; percent: number }
 interface DeckRow {
@@ -110,12 +107,28 @@ function HighlightedSentence({ sentence, word, reading, onWordTap }: { sentence:
  */
 export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { userId: string; isAdmin?: boolean; onClose: () => void }) {
   const { showAlert, showConfirm } = useAppAlert();
+  const {user,getReadAccessToken}=useAuth();
+  const accountRef=useRef(user?.id);accountRef.current=user?.id;
+  const mounted=useRef(true);
+  const round=useRef<ActiveRescueRound|null>(null);
+  const live=useCallback(()=>mounted.current&&accountRef.current===userId,[userId]);
+  const token=useCallback(()=>getReadAccessToken(userId),[getReadAccessToken,userId]);
   const [phase, setPhase] = useState<"intro" | "loading" | "quiz" | "done" | "empty">("intro");
   const [starting, setStarting] = useState(false);
   const [quizCards, setQuizCards] = useState<QuizCard[]>([]);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
-  const [confusionCount, setConfusionCount] = useState(0);
+  const [answerPending,setAnswerPending]=useState(false);
+  const [rescueView,setRescueView]=useState<{account:string;day:string;progress:RescueProgressView}|null>(null);
+  const [recurring,setRecurring]=useState<{account:string;day:string;rows:RecurringMistake[]}|null>(null);
+  const [rescueError,setRescueError]=useState(false);
+  const [showAllMistakes,setShowAllMistakes]=useState(false);
+  const [pendingRounds,setPendingRounds]=useState(0);
+  const [displayDay,setDisplayDay]=useState(singaporeDay);
+  const displayDayRef=useRef(displayDay);displayDayRef.current=displayDay;
+  const todayProgress=rescueView?.account===userId&&rescueView.day===displayDay?rescueView.progress:null;
+  const todayMistakes=recurring?.account===userId&&recurring.day===displayDay?recurring.rows:null;
+  const weakWordsCount=todayProgress?.remaining.length??null;
   const [results, setResults] = useState<{ card: QuizCard; passed: boolean; newPercent: number }[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [backConfirm, setBackConfirm] = useState(false);
@@ -181,17 +194,43 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
   const refreshUsage = () => getTodayUsage(userId, "quiz_weak_words").then(setUsage);
   useEffect(() => { refreshUsage(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Same count_weak_words RPC BottomNav's Quick Actions badge uses — greys out the
-  // Start button below instead of blocking the entry points (Quick Actions tile,
-  // the desktop Practice card) that open this quiz, so those stay clickable even
-  // when there's nothing to review today.
-  const [weakWordsCount, setWeakWordsCount] = useState<number | null>(null);
-  useEffect(() => {
-    const todaySg = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-    supabase.rpc("count_weak_words", { p_today: todaySg }).then(({ data: count }) => {
-      if (typeof count === "number") setWeakWordsCount(count);
-    });
-  }, []);
+  // Share the same scoped snapshot with Quick Actions, with one buffered
+  // write per actual round and local persistence before a network attempt.
+  const refreshRescue=useCallback(async()=>{
+    const day=singaporeDay();if(!live())return;
+    setDisplayDay(day);setPendingRounds(countPendingRescueRounds(userId));
+    try{
+      const progress=await readWeakRescueProgress(userId,day,token);
+      if(live()&&day===singaporeDay()){setRescueView({account:userId,day,progress});setRescueError(false)}
+    }catch{if(live())setRescueError(true)}
+    try{const rows=await readWeakRescueRecurring(userId,day,token);if(live()&&day===singaporeDay())setRecurring({account:userId,day,rows})}catch{/* progress can still be used */}
+  },[userId,token,live]);
+  const flushRescue=useCallback(()=>flushWeakRescueRounds(userId,token,live).catch(()=>0),[userId,token,live]);
+  const persistRound=useCallback((finished:boolean)=>{
+    const active=round.current;if(!active||active.sealed)return true;
+    const row=finalizeRescueRound(active.id,active.startedAt,active.answered,finished);
+    if(row)try{saveWeakRescueRound(active.account,row)}catch{return false}
+    active.sealed=true;round.current=null;
+    return true;
+  },[]);
+  useEffect(()=>{
+    mounted.current=true;
+    const refresh=()=>{if(document.visibilityState==="visible"){void refreshRescue();void flushRescue().then(()=>{if(live())void refreshRescue()})}};
+    const update=(event:Event)=>{const detail=(event as CustomEvent<{userId:string}>).detail;if(detail?.userId===userId&&live())void refreshRescue()};
+    const pagehide=()=>{persistRound(false)};
+    const pageshow=(event:PageTransitionEvent)=>{if(event.persisted){if(!round.current){setPhase("intro");setStarting(false);setAnswerPending(false);setBackConfirm(false)}refresh()}};
+    const storageChange=(event:StorageEvent)=>{if(event.key?.startsWith("flashkado_rescue_round_v1:"+encodeURIComponent(userId)+":")){invalidateRescueRoundHistory(userId);void refreshRescue()}};
+    window.addEventListener("storage",storageChange);
+    window.addEventListener(WEAK_RESCUE_UPDATED,update);window.addEventListener("focus",refresh);window.addEventListener("online",refresh);window.addEventListener("pagehide",pagehide);window.addEventListener("pageshow",pageshow);
+    document.addEventListener("visibilitychange",refresh);
+    const tick=window.setInterval(()=>{if(document.visibilityState==="visible"&&singaporeDay()!==displayDayRef.current)refresh()},15_000);
+    refresh();
+    return ()=>{mounted.current=false;persistRound(false);window.clearInterval(tick);window.removeEventListener("storage",storageChange);window.removeEventListener(WEAK_RESCUE_UPDATED,update);window.removeEventListener("focus",refresh);window.removeEventListener("online",refresh);window.removeEventListener("pagehide",pagehide);window.removeEventListener("pageshow",pageshow);document.removeEventListener("visibilitychange",refresh)};
+  },[userId,live,refreshRescue,flushRescue,persistRound]);
+  const closeRescue=()=>{
+    if(!persistRound(false)){showAlert("Couldn't save this rescue round on this device. Try leaving again.");return}
+    void flushRescue();onClose();
+  };
 
   // Warn on accidental refresh/tab-close mid-quiz — same as the other quizzes.
   useEffect(() => {
@@ -205,10 +244,10 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
   const scoringRef = useRef(false);
 
   const load = async () => {
-    if (loadingRef.current) return;
+    if (loadingRef.current || !live()) return;
     if (!isAdmin && usage != null && usage.remaining <= 0) {
       setError("Daily limit reached — this keeps it free for everyone. Come back tomorrow!");
-      setPhase("loading");
+      setPhase("loading");setStarting(false);
       return;
     }
     closeLookup();
@@ -218,7 +257,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
     setCurrentIdx(0);
     setResults([]);
     setSelected(null);
-    setConfusionCount(0);
+    setAnswerPending(false);
     setShowTips(false);
     setUsedTip(false);
     setError(null);
@@ -228,7 +267,12 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
       // Struggling today — cards failed 3+ times today (daily_struggles) and not
       // yet cleared (answered correctly in this quiz already today). The only pool
       // source now, so fetch just those card ids instead of paginating the whole deck.
-      const sgToday = singaporeDay();
+      const startedAt=Date.now();
+      const sgToday = studyGoalDay(startedAt);
+      const progress=await readWeakRescueProgress(userId,sgToday,token);
+      if(!live())return;
+      const remaining=new Set(progress.remaining);
+      if(!remaining.size){setPhase("empty");return}
       const { data: struggles, error: strugglesErr } = await supabase
         .from("daily_struggles")
         .select("card_id, fail_count")
@@ -260,8 +304,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
         if ((scoreRows ?? []).length < 500) break;
       }
       setKnownWords(mastered);
-      const completedToday = readCompleted(userId, sgToday);
-      const eligibleStruggles = (struggles ?? []).filter((s) => !completedToday.has(s.card_id));
+      const eligibleStruggles = (struggles ?? []).filter((s) => remaining.has(s.card_id));
       const poolCardIds = eligibleStruggles.map((s) => s.card_id);
       const failCounts = new Map(eligibleStruggles.map((s) => [s.card_id, s.fail_count]));
       if (poolCardIds.length === 0) {
@@ -298,6 +341,8 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
           a.tie - b.tie)
         .slice(0, Math.min(POOL_SIZE, pool.length)).map(({ card }) => card);
 
+      if(!live())return;
+      if(sgToday!==singaporeDay())throw Error("A new Singapore day has started. Reopen the quiz to use today’s rescue pool.");
       const res = await authedFetch("/api/quiz/weak-words", {
         method: "POST",
         body: JSON.stringify({ cards: pick.map((c) => ({ japanese: c.japanese, reading: c.reading, english: c.english })) }),
@@ -326,32 +371,30 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
         return;
       }
 
+      if(!live())return;
+      if(sgToday!==singaporeDay())throw Error("A new Singapore day has started. Reopen the quiz to use today’s rescue pool.");
+      round.current={account:userId,id:crypto.randomUUID(),startedAt,day:sgToday,answered:[]};
       setQuizCards(merged);
       setPhase("quiz");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Something went wrong");
     } finally {
       loadingRef.current = false;
+      if(live())setStarting(false);
     }
   };
 
   const handleAnswer = async (choice: string) => {
     routineTouch();
-    if (selected !== null || scoringRef.current) return;
+    if (selected !== null || scoringRef.current || !live() || !round.current) return;
     scoringRef.current = true;
+    setAnswerPending(true);
     setSelected(choice);
 
     const card = quizCards[currentIdx];
     const passed = choice === card.answer;
-    if (!passed) {
-      // Count the exact mistaken pairing, without pretending to know its cause.
-      try {
-        const key = `flashkado-confusion-${userId}-${card.id}-${choice}`;
-        const next = Math.min(999, Number(localStorage.getItem(key) || 0) + 1);
-        localStorage.setItem(key, String(next));
-        setConfusionCount(next);
-      } catch { setConfusionCount(0); }
-    }
+    const activeRound=round.current;
+    activeRound.answered.push(passed?{cardId:card.id}:{cardId:card.id,wrongChoice:choice});
     // Assisted answers still count as quiz attempts, but never silently clear
     // a struggling word or imply that it was recalled without help.
     const old = card.scores?.jp_to_en || { pass: 0, fail: 0, total: 0, percent: 0 };
@@ -360,6 +403,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
     const newTotal = old.total + 1;
     const newPercent = Math.round((newPass / newTotal) * 100);
 
+    try {
     await supabase.from("user_scores").upsert({
       user_id: userId,
       card_id: card.id,
@@ -370,28 +414,26 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
     // Same fire-and-forget "what did I get wrong today" log StudyView's Fail grade
     // writes — this card was already pulled from that same signal, so missing it
     // again here should count the same as missing it in a normal review.
-    if (!passed) {
+    if (!passed && live() && round.current===activeRound) {
       supabase.rpc("record_daily_struggle", { target_user_id: userId, target_card_id: card.id })
-        .then(({ error }) => { if (error) console.error("Error recording daily struggle:", error); else signalWeakWordsMutation(userId); });
+        .then(({ error }) => { if (error) console.error("Error recording daily struggle:", error); else signalWeakWordsMutation(userId,undefined,false); });
     }
     // Do not clear after a single lucky correct guess. The daily failure log
     // remains eligible for another rescue quiz until the next day.
 
-    setResults((prev) => [...prev, { card, passed, newPercent }]);
+    if(live()&&round.current===activeRound)setResults((prev) => [...prev, { card, passed, newPercent }]);
+    } catch {if(live()&&round.current===activeRound)showAlert("Couldn't update the score. You can leave the round and retry later.")} finally {if(live()&&round.current===activeRound)setAnswerPending(false)}
   };
 
   const goNext = () => {
-    if (currentIdx + 1 >= quizCards.length) {
-      // Only a finished round marks its answered words as completed for today.
-      try {
-        const day = singaporeDay();
-        const completed = readCompleted(userId, day);
-        for (const result of results) completed.add(result.card.id);
-        localStorage.setItem(completedKey(userId, day), JSON.stringify([...completed]));
-      } catch (error) { console.warn("Could not save today's completed rescue words:", error); }
-      setPhase("done");
+    if(answerPending||!round.current||!live())return;
+    if(currentIdx+1>=quizCards.length){
+      if(round.current.answered.length!==quizCards.length||results.length!==quizCards.length)return;
+      if(!persistRound(true)){showAlert("Couldn’t save your rescue progress. Please try Finish again.");return}
+      setPhase("done");void flushRescue();void refreshRescue();
       return;
     }
+    if(results.length!==currentIdx+1)return;
     setCurrentIdx((i) => i + 1);
     setSelected(null);
     setShowTips(false);
@@ -399,8 +441,31 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
     scoringRef.current = false;
   };
 
+  function renderRescueProgress(){
+    return <div className="w-full space-y-3 text-left">
+      <div className="rounded-2xl border border-indigo-100 bg-white p-4 space-y-2">
+        <div className="flex justify-between items-center"><p className="font-black text-sm text-slate-800">Today’s Rescue</p>{todayProgress&&<p className="font-black text-xs text-indigo-600">{todayProgress.practised} / {todayProgress.total}</p>}</div>
+        {todayProgress?<><div className="h-2 bg-slate-100 rounded-full overflow-hidden" role="progressbar" aria-label="Today's rescue" aria-valuenow={todayProgress.practised} aria-valuemin={0} aria-valuemax={Math.max(1,todayProgress.total)}><div className="h-full rounded-full bg-indigo-500" style={{width:todayProgress.percent+"%"}}/></div>
+          <p className="text-xs text-slate-500">{todayProgress.remaining.length?todayProgress.remaining.length+" words remaining":todayProgress.total?"All today’s rescue words practised.":"No struggling words today."}</p>
+          {todayProgress.pending>0&&<p className="text-[10px] text-amber-700">{todayProgress.pending} device-only or waiting to sync</p>}
+        </>:<p className="text-xs text-slate-500">{rescueError?"Progress unavailable — retry when online.":"Loading rescue progress…"}</p>}
+        {pendingRounds>0&&<p className="text-[10px] font-bold text-amber-700">{pendingRounds} saved round{pendingRounds===1?"":"s"} waiting to sync</p>}
+        {rescueError&&<button type="button" className="text-xs font-bold text-indigo-600 underline" onClick={()=>{void flushRescue();void refreshRescue()}}>Retry progress</button>}
+      </div>
+      <div className="rounded-2xl border border-amber-100 bg-white p-4 space-y-2">
+        <p className="font-black text-sm text-slate-800">Recurring Mistakes <span className="font-medium text-slate-400 text-[10px]">Last 30 days</span></p>
+        {todayMistakes===null?<p className="text-xs text-slate-500">Saved mistakes unavailable or loading.</p>:todayMistakes.length===0?<p className="text-xs text-slate-500">No repeated wrong choices yet.</p>:todayMistakes.slice(0,showAllMistakes?12:3).map(row=><div key={row.card_id+":"+row.choice} className="rounded-xl bg-amber-50 p-3">
+          <button type="button" onClick={e=>openLookup(row.japanese,row.reading,e)} className="text-sm text-left font-bold text-slate-800 underline">{row.japanese} <span className="font-medium text-xs text-slate-500">{row.reading}</span></button>
+          <p className="text-xs text-slate-700">Meaning: {row.english}</p><p className="text-xs text-amber-800">Often chose: {row.choice} · {row.attempts} recorded rounds</p>
+        </div>)}
+        {todayMistakes&&todayMistakes.length>3&&<button className="text-xs font-bold text-indigo-600" type="button" onClick={()=>setShowAllMistakes(v=>!v)}>{showAllMistakes?"Show less":"See more"}</button>}
+        <p className="text-[10px] text-slate-400">Only actual wrong choices in saved rounds; today’s progress resets daily.</p>
+      </div>
+    </div>;
+  }
   const passedCount = results.filter((r) => r.passed).length;
   const currentCard = quizCards[currentIdx];
+  if(user?.id!==userId)return null;
 
   return (
     <motion.div
@@ -413,7 +478,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
       {/* Header */}
       <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 bg-white shrink-0">
         <button
-          onClick={() => (phase === "intro" || phase === "done" || phase === "empty" ? onClose() : setBackConfirm(true))}
+          onClick={() => (phase === "intro" || phase === "done" || phase === "empty" ? closeRescue() : setBackConfirm(true))}
           className="flex items-center gap-0.5 text-slate-400 hover:text-slate-700 active:scale-90 transition-all"
         >
           <ChevronLeft size={14} />
@@ -429,7 +494,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
       {routineControl}
       {/* Intro */}
       {phase === "intro" && (
-        <div className="flex-1 flex flex-col items-center justify-center px-6 py-8 max-w-lg mx-auto w-full text-center gap-5">
+        <div className="flex-1 flex flex-col items-center justify-start px-6 py-8 max-w-lg mx-auto w-full text-center gap-5 overflow-y-auto">
           <span className="text-5xl">😓</span>
           <div>
             <h2 className="text-xl font-black text-slate-900 mb-2">Review your weak words</h2>
@@ -439,6 +504,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
               won&apos;t remove a word from today&apos;s rescue pool.
             </p>
           </div>
+          {renderRescueProgress()}
           <p className="text-[10px] font-black uppercase tracking-widest text-slate-300">Up to {POOL_SIZE} questions · ~3–5 min</p>
           {!isAdmin && usage != null && usage.remaining <= 0 && (
             <p className="text-rose-400 font-black uppercase tracking-widest text-[10px]">
@@ -447,12 +513,12 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
           )}
           {weakWordsCount === 0 && (
             <p className="text-slate-400 font-black uppercase tracking-widest text-[10px]">
-              Nothing to review today — come back later!
+              Today’s rescue is complete, or no words need rescue yet.
             </p>
           )}
           <button
             onClick={() => { setStarting(true); load(); }}
-            disabled={starting || weakWordsCount === 0 || (!isAdmin && usage != null && usage.remaining <= 0)}
+            disabled={starting || weakWordsCount === null || weakWordsCount === 0 || (!isAdmin && usage != null && usage.remaining <= 0)}
             className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black uppercase tracking-widest text-[11px] active:scale-95 transition-all shadow-sm disabled:opacity-40 flex items-center justify-center gap-2"
           >
             {starting ? <Loader2 size={14} className="animate-spin" /> : null}
@@ -463,13 +529,12 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
 
       {/* Nothing to review */}
       {phase === "empty" && (
-        <div className="flex-1 flex flex-col items-center justify-center gap-5 px-8 text-center">
+        <div className="flex-1 flex flex-col items-center justify-start overflow-y-auto gap-5 px-8 py-6 text-center">
           <span className="text-5xl">🎉</span>
           <p className="text-slate-700 font-black text-base">Nothing to review right now!</p>
-          <p className="text-slate-400 font-medium text-sm leading-relaxed">
-            No cards are struggling today — come back once some are.
-          </p>
-          <button onClick={onClose} className="px-6 py-3 bg-indigo-600 text-white rounded-2xl font-black text-[11px] uppercase tracking-widest active:scale-95 transition-all">
+          <p className="text-slate-400 font-medium text-sm leading-relaxed">No rescue words remaining today.</p>
+          {renderRescueProgress()}
+          <button onClick={closeRescue} className="px-6 py-3 bg-indigo-600 text-white rounded-2xl font-black text-[11px] uppercase tracking-widest active:scale-95 transition-all">
             Close
           </button>
         </div>
@@ -489,7 +554,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
         <div className="flex-1 flex flex-col items-center justify-center gap-5 px-8 text-center">
           <span className="text-5xl">😓</span>
           <p className="text-slate-600 font-bold text-sm">{error}</p>
-          <button onClick={onClose} className="px-6 py-3 bg-indigo-600 text-white rounded-2xl font-black text-[11px] uppercase tracking-widest active:scale-95 transition-all">
+          <button onClick={closeRescue} className="px-6 py-3 bg-indigo-600 text-white rounded-2xl font-black text-[11px] uppercase tracking-widest active:scale-95 transition-all">
             Close
           </button>
         </div>
@@ -622,7 +687,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
                     <p className="font-black text-amber-900">Mistake comparison</p>
                     <p>Your choice: {selected}</p>
                     <p>Correct meaning: {currentCard.answer}</p>
-                    {confusionCount >= 2 && <p className="font-bold text-amber-900">Repeated confusion: you have chosen this incorrect meaning {confusionCount} times on this device.</p>}
+                    {todayMistakes?.some(p=>p.card_id===currentCard.id&&p.choice===normalizeRescueChoice(selected??"")) && <p className="font-bold text-amber-900">This choice is also in your recurring mistakes.</p>}
                     <p>Compare these meanings and the Japanese example. A wrong choice alone does not prove whether the problem was kanji, reading, or vocabulary recall.</p>
                   </div>
                   {knownConnections(currentCard.japanese).length > 0 && (
@@ -648,6 +713,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
                 {selected !== null && (
                   <button
                     onClick={goNext}
+                    disabled={answerPending||results.length!==currentIdx+1}
                     className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black uppercase tracking-widest text-[11px] active:scale-95 transition-all shadow-sm"
                   >
                     {currentIdx + 1 >= quizCards.length ? "Finish" : "Next"}
@@ -696,8 +762,9 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
             </div>
           )}
 
-          <div className="flex gap-3 w-full">
-            <button onClick={onClose} className="flex-1 py-4 bg-slate-100 text-slate-600 rounded-2xl font-black uppercase tracking-widest text-[10px] active:scale-95 transition-all">
+          {renderRescueProgress()}
+          <div className="flex gap-3 w-full mt-4">
+            <button onClick={closeRescue} className="flex-1 py-4 bg-slate-100 text-slate-600 rounded-2xl font-black uppercase tracking-widest text-[10px] active:scale-95 transition-all">
               Done
             </button>
             {!isAdmin && usage != null && usage.remaining <= 0 ? (
@@ -705,7 +772,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
                 Limit reached
               </div>
             ) : (
-              <button onClick={load} className="flex-1 py-4 bg-indigo-600 text-white rounded-2xl font-black uppercase tracking-widest text-[10px] active:scale-95 transition-all shadow-sm">
+              <button onClick={load} disabled={weakWordsCount===0} className="flex-1 py-4 bg-indigo-600 disabled:opacity-40 text-white rounded-2xl font-black uppercase tracking-widest text-[10px] active:scale-95 transition-all shadow-sm">
                 Play Again
               </button>
             )}
@@ -728,7 +795,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
               <button onClick={() => setBackConfirm(false)} className="flex-1 py-3.5 bg-slate-100 text-slate-600 rounded-2xl font-black uppercase tracking-widest text-[11px] active:scale-95 transition-all">
                 Cancel
               </button>
-              <button onClick={onClose} className="flex-1 py-3.5 bg-indigo-600 text-white rounded-2xl font-black uppercase tracking-widest text-[11px] active:scale-95 transition-all shadow-sm">
+              <button onClick={closeRescue} className="flex-1 py-3.5 bg-indigo-600 text-white rounded-2xl font-black uppercase tracking-widest text-[11px] active:scale-95 transition-all shadow-sm">
                 Leave
               </button>
             </div>
