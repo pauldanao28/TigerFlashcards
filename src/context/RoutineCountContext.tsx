@@ -6,16 +6,16 @@ import {countIdb} from "@/lib/routineCountIdb";
 import {mutateOutbox,readReadAloudRoutineReceipts,removeTransferredReadAloudReceipts} from "@/lib/readAloudSyncOutbox";
 import {transferReadAloudRoutineReceipts} from "@/lib/readAloudRoutineBridge";
 import {createCountLane,type Snapshot,type TargetRow} from "@/lib/routineCountTransport";
-import {bindCountAccount,COUNT_SOURCE_UPDATED,COUNT_SOURCE_ERROR,drainRoutineCompletionRecovery} from "@/lib/routineCountClient";
+import {bindCountAccount,COUNT_SOURCE_UPDATED,COUNT_SOURCE_ERROR,drainRoutineCompletionRecovery,routineMemoryOnlyWarning} from "@/lib/routineCountClient";
 import {readReviewQueue,type QueuedReview} from "@/lib/offlineReviewQueue";
 import {createWeakRescueOutbox} from "@/lib/weakRescueOutbox";
 import type {RescueRound} from "@/lib/weakRescueProgress";
 import {WEAK_RESCUE_UPDATED} from "@/lib/weakRescueClient";
 type Counts=Record<CountSkill,number>;
-type State={account:string|null;day:string;counts:Counts;pending:Counts;targets:Counts;status:"loading"|"synced"|"pending"|"offline"|"error";message?:string};
+type State={account:string|null;day:string;counts:Counts;pending:Counts;targets:Counts;status:"loading"|"synced"|"pending"|"offline"|"error";message?:string;memoryOnly:boolean};
 type Store=State&{saveTargets:(v:Counts)=>Promise<boolean>;refresh:()=>void};
 const empty=()=>Object.fromEntries(COUNT_SKILLS.map(k=>[k,0])) as Counts;
-const first=(account:string|null):State=>({account,day:countDay(),counts:empty(),pending:empty(),targets:COUNT_TARGETS,status:"loading"});
+const first=(account:string|null):State=>({account,day:countDay(),counts:empty(),pending:empty(),targets:COUNT_TARGETS,status:"loading",memoryOnly:false});
 const Context=createContext<Store>({...first(null),saveTargets:async()=>false,refresh:()=>{}});
 export const useRoutineCount=()=>useContext(Context);
 type Local={receipts:Map<string,CountReceipt>;reviews:Map<string,QueuedReview>;rescue:Map<string,RescueRound>};
@@ -47,7 +47,7 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
   }
   const hasUnqueried=()=>[...seen.receipts.keys()].some(k=>!queried.receipts.has(k))||[...seen.reviews.keys()].some(k=>!queried.reviews.has(k))||[...seen.rescue.keys()].some(k=>!queried.rescue.has(k));
   const hasSeen=()=>seen.receipts.size+seen.reviews.size+seen.rescue.size>0;
-  const localError=()=>recoveryError??bridgeError;
+  const localError=()=>routineMemoryOnlyWarning(uid)??recoveryError??bridgeError;
   function resetDay(){day=countDay();baseline=null;seen=local();confirmed=identities();queried=identities();reconcileRetries=0;snapshotFresh=false;status="loading";message=undefined;}
   function rearmReconciliation(){reconcileRetries=0;if(!hasUnqueried())queried=identities();}
   function overlay(){
@@ -56,7 +56,11 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
    for(const [key,r] of seen.receipts)if(r.study_date===day&&!known.has(key))pending[COUNT_SOURCES[r.source]]++;
    for(const [key,r] of seen.reviews)if(!knownReviews.has(key)&&Number.isFinite(Date.parse(r.reviewedAt))&&countDay(Date.parse(r.reviewedAt))===day)pending.vocabulary++;
    for(const [key,r] of seen.rescue)if(!knownRescue.has(key)&&r.study_date===day)pending.vocabulary+=new Set(r.completed_card_ids).size;
-   setState({account,day,counts,pending,targets,status,message});
+   // The warning is derived from the owning account\u0027s unsaved identities,
+   // not from event arrival order. Unrelated async collection/status changes
+   // cannot claim local durability while the only copy is still in memory.
+   const warning=routineMemoryOnlyWarning(uid);
+   setState({account,day,counts,pending,targets,status:warning?"error":status,message:warning??message,memoryOnly:!!warning});
   }
   async function collect(allowRecovery=false){
    const d=day;
@@ -155,7 +159,8 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
    finally{flight=false;if(rerun&&current()){rerun=false;schedule(60000);}}
   }
   engine.current={account,save,refresh:()=>{retries=0;rearmReconciliation();schedule(0)}};
-  setState({...first(account),targets});void run();
+  const openingWarning=routineMemoryOnlyWarning(uid);
+  setState({...first(account),targets,...(openingWarning?{status:"error",message:openingWarning,memoryOnly:true}:{})});void run();
   window.addEventListener(COUNT_SOURCE_UPDATED,changed);window.addEventListener(WEAK_RESCUE_UPDATED,changed);
   window.addEventListener(COUNT_SOURCE_ERROR,failed);window.addEventListener("online",wake);document.addEventListener("visibilitychange",wake);
   // Wake only at Singapore midnight, not on a timer/tick of activity.
@@ -164,5 +169,11 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
   return ()=>{alive=false;bindCountAccount(null);lane.close();if(engine.current?.account===account)engine.current=null;if(next)clearTimeout(next);clearTimeout(boundary);window.removeEventListener(COUNT_SOURCE_UPDATED,changed);window.removeEventListener(WEAK_RESCUE_UPDATED,changed);window.removeEventListener(COUNT_SOURCE_ERROR,failed);window.removeEventListener("online",wake);document.removeEventListener("visibilitychange",wake)};
  },[account]);
  const scoped=state.account===account?state:first(account);
- return <Context.Provider value={{...scoped,saveTargets:v=>engine.current?.account===account?engine.current.save(v):Promise.resolve(false),refresh:()=>{if(engine.current?.account===account)engine.current.refresh()}}}>{children}</Context.Provider>;
+ const refresh=()=>{if(engine.current?.account===account)engine.current.refresh()};
+ return <Context.Provider value={{...scoped,saveTargets:v=>engine.current?.account===account?engine.current.save(v):Promise.resolve(false),refresh}}>
+  {children}
+  {scoped.memoryOnly&&<aside role="alert" className="fixed inset-x-3 top-[max(0.75rem,env(safe-area-inset-top))] z-[1000] mx-auto max-w-md rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs font-semibold text-amber-950 shadow-md">
+   <p>{scoped.message}</p><button type="button" onClick={refresh} className="mt-1 underline font-bold">Retry save</button>
+  </aside>}
+ </Context.Provider>;
 }

@@ -31,7 +31,7 @@ const providerUrl=moduleWith("context/RoutineCountContext.tsx",{
  "@/lib/weakRescueOutbox":rescue,"@/lib/weakRescueClient":rescueEvents,
 });
 const {countReceiptKey,countDay,countReceipt,COUNT_TARGETS,COUNT_SOURCES}=await import(model),{countIdb}=await import(countStore);
-const {recordRoutineCompletion}=await import(countClient);
+const {recordRoutineCompletion,countSourceChanged}=await import(countClient);
 const remote=new Map(),appendLog=[],snapshotLog=[],remoteReviews=new Map(),remoteRescue=new Map();let failNext=false,holdAppend=null;
 globalThis.fixtureReviewRows=new Map();globalThis.fixtureRescueRows=new Map();
 globalThis.countAuth="A";
@@ -103,6 +103,35 @@ test("mounted provider batches receipts, fences old ACK, reconciles 101+ IDs and
   await act(async()=>{stateNow.refresh();await until(()=>[...timers.values()].some(r=>r.due-now<=60000));await advance(60000);await until(()=>appendLog.some(r=>r.account==="B")&&snapshotLog.filter(r=>r.account==="B").length>=2);await tick();await tick()});
   assert.equal(stateNow.counts.grammar,1);assert.equal((await countIdb("B").pending()).length,0);assert(![...storage.keys()].some(k=>k.startsWith("flashkado-count-recovery-v1:B:")));
   assert.equal(appendLog.filter(r=>r.account==="B").length,1);
+  // Riku regression: both durable stores reject one accepted source unit.
+  // Async COUNT_SOURCE_UPDATED collection must not erase the memory-only
+  // warning; an exact successful retry (not a generic status) clears it.
+  async function failBoth(owner,unit){
+   const put=localStorage.setItem,tx=IDBDatabase.prototype.transaction;let refused=false;
+   localStorage.setItem=(key,value)=>{if(key.startsWith("flashkado-count-recovery-v1:"+owner+":"))throw Error("temporary backup failure");return put(key,value)};
+   IDBDatabase.prototype.transaction=function(names,mode,...args){if(!refused&&names==="receipts"&&mode==="readwrite"){refused=true;throw Error("temporary IDB failure")}return tx.call(this,names,mode,...args)};
+   try{await act(async()=>{assert.equal(await recordRoutineCompletion(owner,"sentence_speak",unit),false);await tick();await tick()})}
+   finally{localStorage.setItem=put;IDBDatabase.prototype.transaction=tx}
+  }
+  await failBoth("B","memory-warning");
+  assert.equal((await countIdb("B").pending()).length,0);assert(![...storage.keys()].some(k=>k.startsWith("flashkado-count-recovery-v1:B:")));
+  assert.equal(stateNow.status,"error");assert.match(stateNow.message,/retained in memory; do not close/);assert.equal(stateNow.memoryOnly,true);assert.equal(rendered.root.findAllByProps({role:"alert"}).length,1);
+  await act(async()=>{countSourceChanged("B");await tick();await tick()});
+  assert.equal(stateNow.status,"error");assert.match(stateNow.message,/retained in memory; do not close/);
+  await act(async()=>{rendered.root.findAllByType("button").find(b=>b.children.includes("Retry save")).props.onClick();await until(()=>[...timers.values()].some(r=>r.due-now<=60000));await advance(60000);await until(()=>appendLog.filter(r=>r.account==="B").length===2&&snapshotLog.filter(r=>r.account==="B").length>=3);await tick();await tick()});
+  assert.equal(stateNow.counts.speaking,1);assert.equal(stateNow.status,"synced");assert.equal(stateNow.memoryOnly,false);assert.equal(rendered.root.findAllByProps({role:"alert"}).length,0);assert(!/retained in memory/.test(stateNow.message??""));assert.equal((await countIdb("B").pending()).length,0);
+  assert.equal(appendLog.filter(r=>r.account==="B").flatMap(r=>r.rows).filter(r=>r.unit_id==="memory-warning").length,1);
+  // A second owner-bound warning cannot appear in another account or clear
+  // merely because that other account's sync succeeded.
+  await failBoth("B","memory-account-fence");assert.match(stateNow.message,/retained in memory/);
+  await act(async()=>{globalThis.countAuth="X";rendered.update(tree())});
+  await act(async()=>{await until(()=>snapshotLog.some(r=>r.account==="X"));await tick();await tick()});
+  assert.equal(stateNow.account,"X");assert.equal(stateNow.status,"synced");assert.equal(stateNow.memoryOnly,false);assert.equal(rendered.root.findAllByProps({role:"alert"}).length,0);assert(!/retained in memory/.test(stateNow.message??""));assert.equal(stateNow.counts.speaking,0);
+  assert.equal(appendLog.filter(r=>r.account==="X").length,0);assert.equal(appendLog.filter(r=>r.account==="B").length,2);
+  await act(async()=>{globalThis.countAuth="B";rendered.update(tree())});
+  await act(async()=>{await until(()=>appendLog.filter(r=>r.account==="B").length===3&&snapshotLog.filter(r=>r.account==="B").length>=4);await tick();await tick()});
+  assert.equal(stateNow.account,"B");assert.equal(stateNow.counts.speaking,2);assert.equal(stateNow.status,"synced");assert(!/retained in memory/.test(stateNow.message??""));assert.equal((await countIdb("B").pending()).length,0);
+  assert.equal(appendLog.filter(r=>r.account==="B").flatMap(r=>r.rows).filter(r=>r.unit_id==="memory-account-fence").length,1);
   // Another tab committed 101+ pending IDs of every category. The existing
   // source queues deliberately remain stale throughout the reconciliation.
   const uuid=i=>"00000000-0000-4000-8000-"+String(i).padStart(12,"0");

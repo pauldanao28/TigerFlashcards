@@ -52,10 +52,12 @@ test("when both local stores fail transiently, open-session retry retains origin
  const failure=new Promise(resolve=>window.addEventListener(client.COUNT_SOURCE_ERROR,event=>{reported=event.detail;resolve()},{once:true}));
  try{
   assert.equal(rounds.completeRoutineRound(round,"memory-owner",0,"sentence_speak"),true);await failure;
-  assert.match(reported.message,/retained in memory/);assert.equal(rounds.completeRoutineRound(round,"memory-owner",0,"sentence_speak"),false);
+  assert.match(reported.message,/retained in memory/);assert.match(client.routineMemoryOnlyWarning("memory-owner"),/do not close/);assert.equal(client.routineMemoryOnlyWarning("other"),undefined);assert.equal(rounds.completeRoutineRound(round,"memory-owner",0,"sentence_speak"),false);
  }finally{localStorage.setItem=put;IDBDatabase.prototype.transaction=transaction;}
  assert.equal((await countIdb("memory-owner").pending()).length,0);
- await client.drainRoutineCompletionRecovery("memory-owner",()=>true);
+ client.bindCountAccount("other");assert.equal(client.routineMemoryOnlyWarning("memory-owner"),undefined);assert.equal(client.routineMemoryOnlyWarning("other"),undefined);
+ client.bindCountAccount("memory-owner");assert.match(client.routineMemoryOnlyWarning("memory-owner"),/do not close/);
+ await client.drainRoutineCompletionRecovery("memory-owner",()=>true);assert.equal(client.routineMemoryOnlyWarning("memory-owner"),undefined);
  assert.deepEqual(await countIdb("memory-owner").pending(),[{source:"sentence_speak",unit_id:round.id+":0",study_date:day}]);
  await client.drainRoutineCompletionRecovery("memory-owner",()=>true);assert.equal((await countIdb("memory-owner").pending()).length,1);
  client.bindCountAccount(null);
@@ -71,5 +73,22 @@ test("failed recovery cleanup retains source and a retry removes it without anot
  assert.equal((await countIdb("cleanup-owner").pending()).length,1);assert([...m.keys()].some(k=>k.startsWith("flashkado-count-recovery-v1:cleanup-owner:")));
  await client.drainRoutineCompletionRecovery("cleanup-owner",()=>true);
  assert.equal((await countIdb("cleanup-owner").pending()).length,1);assert(![...m.keys()].some(k=>k.startsWith("flashkado-count-recovery-v1:cleanup-owner:")));
+ client.bindCountAccount(null);
+});
+
+test("warning remains until every exact memory-only receipt is durable, even if one recovers first",async()=>{
+ client.bindCountAccount("multi-owner");const day=countDay(),put=localStorage.setItem,transaction=IDBDatabase.prototype.transaction;
+ localStorage.setItem=()=>{throw Error("backup unavailable")};
+ IDBDatabase.prototype.transaction=function(names,mode,...args){if(names==="receipts"&&mode==="readwrite")throw Error("IDB unavailable");return transaction.call(this,names,mode,...args)};
+ try{assert.equal(await client.recordRoutineCompletion("multi-owner","kana","one",day),false);assert.equal(await client.recordRoutineCompletion("multi-owner","kana","two",day),false)}
+ finally{localStorage.setItem=put;IDBDatabase.prototype.transaction=transaction}
+ assert.match(client.routineMemoryOnlyWarning("multi-owner"),/do not close/);
+ let writes=0;
+ IDBDatabase.prototype.transaction=function(names,mode,...args){if(names==="receipts"&&mode==="readwrite"&&++writes===2)throw Error("second receipt still unavailable");return transaction.call(this,names,mode,...args)};
+ try{await assert.rejects(client.drainRoutineCompletionRecovery("multi-owner",()=>true),/second receipt still unavailable/)}
+ finally{IDBDatabase.prototype.transaction=transaction}
+ assert.equal((await countIdb("multi-owner").pending()).length,1);assert.match(client.routineMemoryOnlyWarning("multi-owner"),/do not close/);
+ await client.drainRoutineCompletionRecovery("multi-owner",()=>true);
+ assert.equal((await countIdb("multi-owner").pending()).length,2);assert.equal(client.routineMemoryOnlyWarning("multi-owner"),undefined);
  client.bindCountAccount(null);
 });
