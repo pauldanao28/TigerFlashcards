@@ -28,6 +28,7 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
  useEffect(()=>{
   bindCountAccount(account);
   if(!account){setState(first(null));return}
+  const uid=account;
   let alive=true,day=countDay(),status:State["status"]="loading",message:string|undefined,targets=cachedTargets(account),baseline:Snapshot|null=null,targetRevision:TargetRow|null=null,seen=local();
   let snapshotFresh=false,flight=false,rerun=false,next:ReturnType<typeof setTimeout>|null=null,lastAttempt=0,retries=0;
   const store=countIdb(account),lane=createCountLane(account,()=>alive);
@@ -43,8 +44,8 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
   async function collect(){
    const d=day,rows=await store.day(d);if(!current()||d!==day)return;
    for(const row of rows)if(row.pending)seen.receipts.set(countReceiptKey(row.receipt),row.receipt);
-   for(const r of readReviewQueue(account))if(uuid.test(r.id)&&Number.isFinite(Date.parse(r.reviewedAt))&&countDay(Date.parse(r.reviewedAt))===d)seen.reviews.set(r.id,r);
-   for(const r of createWeakRescueOutbox(localStorage,account).list())if(uuid.test(r.round_id)&&r.study_date===d)seen.rescue.set(r.round_id,r);
+   for(const r of readReviewQueue(uid))if(uuid.test(r.id)&&Number.isFinite(Date.parse(r.reviewedAt))&&countDay(Date.parse(r.reviewedAt))===d)seen.reviews.set(r.id,r);
+   for(const r of createWeakRescueOutbox(localStorage,uid).list())if(uuid.test(r.round_id)&&r.study_date===d)seen.rescue.set(r.round_id,r);
   }
   async function run(){
    if(!current()||flight)return;flight=true;lastAttempt=Date.now();
@@ -55,6 +56,7 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
     const startedDay=day,rows=await store.pending(50);
     if(rows.length){
       const canonical=await lane.append(rows);if(!current())return;
+      if(canonical.length!==rows.length||new Set(canonical.map(countReceiptKey)).size!==rows.length||canonical.some(r=>!rows.some(x=>countReceiptKey(r)===countReceiptKey(x))))throw Error("Count batch ACK did not match")
       const byKey=new Map(canonical.map(r=>[countReceiptKey(r),r]));
       for(const row of rows){
        const saved=byKey.get(countReceiptKey(row));if(!saved)continue;
@@ -68,7 +70,7 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
     const rs=[...seen.receipts.values()].slice(0,100),rv=[...seen.reviews.keys()].slice(0,100),wr=[...seen.rescue.keys()].slice(0,100);
     const snap=await lane.snapshot(startedDay,rs,rv,wr);if(!current()||startedDay!==day||day!==countDay())return;
     baseline=snap;snapshotFresh=true;targetRevision=snap.targets;targets=snap.targets?normalizeTargets(snap.targets):COUNT_TARGETS;
-    try{localStorage.setItem(targetsCache(account),JSON.stringify(targets))}catch{}
+    try{localStorage.setItem(targetsCache(uid),JSON.stringify(targets))}catch{}
     // Remove IDs which server already includes. Existing review and rescue
     // queues remain their source of truth and are never written by this provider.
     for(const r of snap.receipts)seen.receipts.delete(countReceiptKey(r));for(const id of snap.reviews)seen.reviews.delete(id);for(const id of snap.rescue)seen.rescue.delete(id);
@@ -99,10 +101,11 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
   // Only an intentional target save writes settings; no writes on mount,
   // idle, typing, or time. Require loaded server revision, not a local guess.
   async function save(values:Counts){
-   if(!current()||!snapshotFresh||!navigator.onLine||flight)return false;
+   if(!current())return false;
+   if(!snapshotFresh||!navigator.onLine||flight){message="Wait for the current sync or reconnect before saving goals.";overlay();return false;}
    flight=true;
    try{const saved=await lane.saveTargets(normalizeTargets(values),targetRevision);if(!current())return false;
-    targetRevision=saved;targets=normalizeTargets(saved);try{localStorage.setItem(targetsCache(account),JSON.stringify(targets))}catch{}message=undefined;overlay();return true;
+    targetRevision=saved;targets=normalizeTargets(saved);try{localStorage.setItem(targetsCache(uid),JSON.stringify(targets))}catch{}message=undefined;overlay();return true;
    }catch(e){if(current()){status="error";message=e instanceof Error?e.message:"Goal save failed";overlay();}return false}
    finally{flight=false;if(rerun&&current()){rerun=false;schedule(60000);}}
   }
