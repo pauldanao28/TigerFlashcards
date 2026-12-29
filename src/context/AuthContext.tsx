@@ -1,13 +1,15 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { createProfileNameScope, profileNameFor, saveProfileName, type ProfileNameSnapshot } from "@/lib/profileName";
-import { supabase, PW_RECOVERY_KEY } from "@/lib/supabase";
-import { User } from "@supabase/supabase-js";
+import { supabase, PW_RECOVERY_KEY, createScopedReadClient } from "@/lib/supabase";
+import { scopedReadToken, settleBeforeAbort } from "@/lib/cardsCriticalRead";
+import { User, type Session } from "@supabase/supabase-js";
 
 interface AuthContextType {
   user: User | null;
   loading: boolean;
   profileName: string | null;
+  getReadAccessToken: (userId:string) => Promise<string>;
   rememberProfileName: (userId: string, name: string | null) => void;
 }
 
@@ -15,6 +17,7 @@ const AuthContext = createContext<AuthContextType>({
   user: null,
   loading: true,
   profileName: null,
+  getReadAccessToken: async () => { throw new Error("Session not ready."); },
   rememberProfileName: () => {},
 });
 
@@ -23,7 +26,11 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const [loading, setLoading] = useState(true);
   const [profileIdentity, setProfileIdentity] = useState<ProfileNameSnapshot | null>(null);
   const profileScope = useRef(createProfileNameScope()).current;
-  const setAuthenticatedUser = useCallback((next: User | null) => {
+  const sessionRef = useRef<Session | null>(null);
+  const getReadAccessToken = useCallback(async (userId:string) => scopedReadToken(sessionRef.current,userId), []);
+  const setAuthenticatedSession = useCallback((session:Session | null) => {
+    sessionRef.current = session;
+    const next = session?.user ?? null;
     if (profileScope.switchUser(next?.id ?? null)) setProfileIdentity(null);
     setUser(next);
   }, [profileScope]);
@@ -45,11 +52,9 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     const timer = setTimeout(() => controller.abort(), 10000);
     void (async () => {
       try {
-        const { data, error } = await supabase.from("profiles")
-          .select("full_name")
-          .eq("id", userId)
-          .abortSignal(controller.signal)
-          .maybeSingle();
+        const read = createScopedReadClient(() => getReadAccessToken(userId));
+        const { data, error } = await settleBeforeAbort(read.from("profiles")
+          .select("full_name").eq("id", userId).abortSignal(controller.signal).maybeSingle(), controller.signal);
         if (cancelled || controller.signal.aborted || error || !data || !profileScope.accepts(ticket)) return;
         setProfileIdentity(saveProfileName(userId, data.full_name ?? null));
       } catch (error) {
@@ -63,7 +68,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [user?.id, profileScope]);
+  }, [user?.id, profileScope, getReadAccessToken]);
 
   useEffect(() => {
     // 1. Check active sessions on load
@@ -88,7 +93,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         if (code && window.location.pathname !== "/update-password") {
           const { data, error } = await supabase.auth.exchangeCodeForSession(code);
           if (!error) {
-            setAuthenticatedUser(data.session?.user ?? null);
+            setAuthenticatedSession(data.session ?? null);
             window.history.replaceState({}, "", window.location.pathname);
             return;
           }
@@ -98,7 +103,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         const {
           data: { session },
         } = await supabase.auth.getSession();
-        setAuthenticatedUser(session?.user ?? null);
+        setAuthenticatedSession(session ?? null);
 
         // A reset link whose redirect wasn't allowed lands on the Site URL instead
         // of /update-password — the user is signed in by the link but would never
@@ -123,15 +128,15 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, session) => {
-      setAuthenticatedUser(session?.user ?? null);
+      setAuthenticatedSession(session ?? null);
       setLoading(false);
     });
 
     return () => subscription.unsubscribe();
-  }, [setAuthenticatedUser]);
+  }, [setAuthenticatedSession]);
 
   return (
-    <AuthContext.Provider value={{ user, loading, profileName: profileNameFor(user?.id ?? null, profileIdentity), rememberProfileName }}>
+    <AuthContext.Provider value={{ user, loading, profileName: profileNameFor(user?.id ?? null, profileIdentity), rememberProfileName, getReadAccessToken }}>
       {children}
     </AuthContext.Provider>
   );
