@@ -1,4 +1,5 @@
 "use client";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import { notifyFriendsQuizDone } from "@/lib/push";
@@ -104,6 +105,7 @@ export default function ListeningQuiz({ userId, isAdmin = false, onClose }: List
   const [defaultDeckId, setDefaultDeckId] = useState<string | null>(null);
   const { lookup, openLookup, setEditWord, closeLookup } = useWordLookup(userId);
   const [backConfirm, setBackConfirm] = useState(false);
+  const routineTouch=useRoutinePractice(userId,"listening",phase==="quiz"&&questions.length>0&&!starting&&!error&&!isPlaying&&!backConfirm&&!lookup);
   const [skillScore, setSkillScore] = useState<{ from: number; to: number } | null>(null);
   const [animatedScore, setAnimatedScore] = useState(0);
   const [animatedPct, setAnimatedPct] = useState(0);
@@ -368,6 +370,7 @@ export default function ListeningQuiz({ userId, isAdmin = false, onClose }: List
   }, [questions, currentIdx]);
 
   const handleRate = (gotIt: boolean) => {
+    routineTouch();
     const q = questions[currentIdx];
     stopTTS();
     const newResults = [...results, { q, gotIt }];
@@ -593,7 +596,7 @@ export default function ListeningQuiz({ userId, isAdmin = false, onClose }: List
               <div className="mt-auto shrink-0 pb-safe">
                 {!revealed ? (
                   <button
-                    onClick={() => setRevealed(true)}
+                    onClick={() => { routineTouch(); setRevealed(true); }}
                     className="w-full py-4 bg-slate-800 text-white rounded-2xl font-black uppercase tracking-widest text-[11px] active:scale-95 transition-all shadow-sm"
                   >
                     Reveal Text

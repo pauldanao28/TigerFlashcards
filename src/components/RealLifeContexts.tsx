@@ -1,4 +1,5 @@
 "use client";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronRight, Lightbulb, MessageCircle, Sparkles } from "lucide-react";
@@ -88,6 +89,7 @@ function ContextLane({ userId, cardId, level }: { userId: string; cardId: string
 
   const context = contexts[index];
   const count = batchSize(contexts.length);
+  useRoutinePractice(userId,"speaking",!!context&&!busy&&!error,"long",cardId+":"+index);
   return <div className="space-y-3 text-sm text-slate-700 dark:text-slate-100">
     {busy && <p role="status" className="text-xs text-indigo-600 dark:text-indigo-300">{loaded ? "Preparing new practice…" : "Loading saved practice…"}</p>}
     {notice && <p role="status" className="text-xs text-indigo-600 dark:text-indigo-300">{notice}</p>}

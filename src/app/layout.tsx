@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import "./globals.css";
 import { AuthProvider } from "@/context/AuthContext";
+import { RoutineTimeProvider } from "@/context/RoutineTimeContext";
 import { UploadGuardProvider } from "@/context/UploadGuardContext";
 import { AlertProvider } from "@/context/AlertContext";
 import { FriendsProvider } from "@/context/FriendsContext";
@@ -129,6 +130,7 @@ export default function RootLayout({
       <body className="antialiased bg-slate-50 text-slate-900">
         <SilentAppUpdater initialVersion={process.env.VERCEL_GIT_COMMIT_SHA || "development"} />
         <AuthProvider>
+          <RoutineTimeProvider>
           <AlertProvider>
             <UploadGuardProvider>
               <FriendsProvider>
@@ -142,6 +144,7 @@ export default function RootLayout({
               </FriendsProvider>
             </UploadGuardProvider>
           </AlertProvider>
+          </RoutineTimeProvider>
         </AuthProvider>
       </body>
     </html>

@@ -1,4 +1,6 @@
 "use client";
+import { useAuth } from "@/context/AuthContext";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 import { useEffect, useRef, useState } from "react";
 import { X, Mic, Square, Loader2, RotateCcw } from "lucide-react";
 import { authedFetch } from "@/lib/authedFetch";
@@ -39,6 +41,8 @@ export default function ConversationSpeaking({ onClose }: { onClose: () => void 
   const [attempts, setAttempts] = useState(0);
   const [correct, setCorrect] = useState(0);
   const [done, setDone] = useState(false);
+  const {user}=useAuth();
+  useRoutinePractice(user?.id,"speaking",turns.length>0&&!done&&!loading&&!checking&&!error,"long",String(index));
   const recognizer = useRef<Recognizer | null>(null);
   useEffect(() => () => { recognizer.current?.stop(); }, []);
 

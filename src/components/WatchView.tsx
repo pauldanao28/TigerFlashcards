@@ -1,4 +1,5 @@
 "use client";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 import SourceStudy from "@/components/SourceStudy";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronLeft, ChevronUp, List, MonitorPlay, Play, Plus, Repeat, RotateCcw, Sparkles, Trash2, Upload, X } from "lucide-react";
@@ -96,6 +97,7 @@ export default function WatchView({ userId, onClose }: { userId: string; onClose
 
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [playing, setPlaying] = useState(false);
+  useRoutinePractice(userId,"listening",phase==="watching"&&playing&&lines.length>0&&tab==="captions"&&!playerError,"playback",videoId??"",true);
   const [currentTime, setCurrentTime] = useState(0);
 
   const playerHostRef = useRef<HTMLDivElement>(null);

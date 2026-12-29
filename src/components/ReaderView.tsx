@@ -1,4 +1,5 @@
 "use client";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 import SourceStudy from "@/components/SourceStudy";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -83,6 +84,7 @@ export default function ReaderView({ userId, onClose }: { userId: string; onClos
 
   // ── Tap a word → shared lookup sheet (Jisho + deck status), same as the quizzes ──
   const { lookup, openLookup, setEditWord, closeLookup } = useWordLookup(userId);
+  useRoutinePractice(userId,"reading",phase==="reading"&&!!passage&&!generating&&!asking&&!error&&!lookup,"long",passage);
   const handleWordTap = (word: string, e: React.MouseEvent | React.TouchEvent, reading = "") => openLookup(word, reading, e);
 
   useEffect(() => {

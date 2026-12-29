@@ -1,4 +1,5 @@
 "use client";
+import {useRoutinePractice} from "@/context/RoutineTimeContext";
 import {useEffect,useMemo,useRef,useState} from "react";
 import {ArrowLeft,BookOpen,Plus,RotateCcw,SkipForward} from "lucide-react";
 import TappableText from "@/components/TappableText";
@@ -49,6 +50,7 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
   },[identity,userId,session.passage.text]);
   useEffect(()=>{if(!enabled){speech.stop();closeLookup();commit(setShadowLookup(cursorRef.current,false));}},[enabled]);
   const lookupOpen=!!lookup;
+  useRoutinePractice(userId,"speaking",enabled&&cursor.phase==="ready"&&!lookupOpen&&!adding,"long",identity);
   function focusables(scope:HTMLElement|null):HTMLElement[]{
     if(!scope)return [];
     return Array.from(scope.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], summary, [tabindex]:not([tabindex="-1"])'))

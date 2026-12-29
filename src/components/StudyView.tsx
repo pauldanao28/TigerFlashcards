@@ -1,4 +1,5 @@
 "use client";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 import SourceStudy from "@/components/SourceStudy";
 import CardMetadataFilters from "@/components/CardMetadataFilters";
 import { availableSituationTags, cardMatchesMetadata, type CardType } from "@/lib/cardMetadata";
@@ -728,6 +729,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
   const [environmentFailed, setEnvironmentFailed] = useState(false);
   const [environmentError, setEnvironmentError] = useState("");
+  const routineTouch=useRoutinePractice(user?.id,"vocabulary",!!(active&&!loading&&currentCard&&hasLoadedOnce&&!dataLoading&&!deckLoadError&&!environmentFailed&&!aiLoading&&renderedDeckOwner===user?.id&&!showHistoryModal&&!showQuiz&&!showListeningQuiz&&!showQuickSettings&&!showQuickMenu&&!showMiniFilters&&!showMobileInsights&&!showSourceStudy&&!activeCelebration));
   const [environmentAttempt, setEnvironmentAttempt] = useState(0);
   // A late startup profile response must not overwrite preferences refreshed
   // after entering Study or changed from the Cards tab.
@@ -1412,6 +1414,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       const now = Date.now();
       if (now - lastGradeAtRef.current < 400) return;
       lastGradeAtRef.current = now;
+      routineTouch();
       hasInteracted.current = true;
 
       // Dismiss the swipe-tutorial overlay on the first graded card, regardless of
@@ -1710,6 +1713,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       showHints,
       reflexMode,
       markRetentionDirty,
+      routineTouch,
       reviewsToday,
       masteredToday,
     ],
@@ -2099,6 +2103,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         case "ArrowUp":
         case " ": // Spacebar support
           e.preventDefault();
+          routineTouch();
           setIsFlipped((prev) => !prev);
           break;
 
@@ -2123,7 +2128,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [handleScore, active]); // Removed isFlipped because we use the functional update (prev => !prev)
+  }, [handleScore, active, routineTouch]); // Removed isFlipped because we use the functional update (prev => !prev)
 
   // 1. Calculate Global Stats using your common function (or inline)
   const globalStats = useMemo(() => calculateGlobalStats(cards), [cards]);
@@ -2411,7 +2416,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
               card={currentCard}
               language={language}
               isFlipped={isFlipped}
-              onFlip={setIsFlipped}
+              onFlip={value => { routineTouch(); setIsFlipped(value); }}
               onSwipe={onSwipe}
             />
           ) : (
@@ -3392,7 +3397,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                     autoPlayEn={active && autoPlayEn && hasInteracted.current}
                     sfxEnabled={sfxEnabled}
                     isFlipped={isFlipped}
-                    onFlip={setIsFlipped}
+                    onFlip={value => { routineTouch(); setIsFlipped(value); }}
                     audioPulse={audioPulse}
                     isPriority={!!currentCard.is_priority}
                     onTogglePriority={() => togglePriority(currentCard)}

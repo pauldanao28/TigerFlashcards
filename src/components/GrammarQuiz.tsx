@@ -1,4 +1,5 @@
 "use client";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 import { useState, useRef, useCallback, useEffect } from "react";
 import { supabase } from "@/lib/supabase";
 import { notifyFriendsQuizDone } from "@/lib/push";
@@ -192,6 +193,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
 
   // Back confirm
   const [backConfirm, setBackConfirm] = useState(false);
+  const routineTouch=useRoutinePractice(userId,"grammar",phase==="quiz"&&questions.length>0&&!starting&&!error&&!backConfirm&&!lookup);
 
   useEffect(() => {
     supabase.from("decks").select("id").eq("user_id", userId).eq("is_default", true).single()
@@ -537,6 +539,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
         const isLast = index + 1 >= questions.length;
 
         const advance = (wrongItem?: { mistake: string; correct: string; reason: string }, bonusScore = 0) => {
+          routineTouch();
           const nextWrong = wrongItem ? [...wrong, wrongItem] : wrong;
           if (wrongItem) setWrong(nextWrong);
           const effectiveScore = score + bonusScore;
@@ -600,7 +603,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
                       }
                       return (
                         <button key={choice}
-                          onClick={() => { if (!answered) { setSelected(choice); const ok = choice === q.answer; if (ok) setScore(s => s + 1); recordPatternResult(q.pattern_id, ok); } }}
+                          onClick={() => { if (!answered) { routineTouch(); setSelected(choice); const ok = choice === q.answer; if (ok) setScore(s => s + 1); recordPatternResult(q.pattern_id, ok); } }}
                           className={`px-4 py-4 rounded-2xl border-2 text-sm font-black transition-all ${style}`}>
                           <TappableText text={choice} keyPrefix={`ch-${choice}`} onWordTap={handleWordClick} />
                         </button>
@@ -644,7 +647,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
                       }
                       return (
                         <button key={choice} disabled={answered}
-                          onClick={() => { setSelected(choice); const ok = choice === q.answer; if (ok) setScore(s => s + 1); recordPatternResult(q.pattern_id, ok); }}
+                          onClick={() => { routineTouch(); setSelected(choice); const ok = choice === q.answer; if (ok) setScore(s => s + 1); recordPatternResult(q.pattern_id, ok); }}
                           className={`px-4 py-4 rounded-2xl border-2 text-sm font-bold transition-all ${style}`}>
                           {choice}
                         </button>
@@ -678,7 +681,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
                 </div>
                 {!writingSubmitted ? (
                   <>
-                    <textarea value={writingInput} onChange={e => setWritingInput(e.target.value)}
+                    <textarea value={writingInput} onChange={e => { routineTouch(); setWritingInput(e.target.value); }}
                       placeholder="日本語で書いてください..." rows={3}
                       className="w-full rounded-2xl border-2 border-slate-200 px-4 py-3 text-base font-bold text-slate-800 outline-none focus:border-amber-400 resize-none bg-white" />
                     <button disabled={!writingInput.trim()} onClick={() => {

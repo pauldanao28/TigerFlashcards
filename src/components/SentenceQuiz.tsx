@@ -1,4 +1,5 @@
 "use client";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import { notifyFriendsQuizDone } from "@/lib/push";
@@ -112,6 +113,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
   const [defaultDeckId, setDefaultDeckId] = useState<string | null>(null);
   const { lookup, openLookup, setEditWord, closeLookup } = useWordLookup(userId);
   const [backConfirm, setBackConfirm] = useState(false);
+  const routineTouch=useRoutinePractice(userId,productionMode?"speaking":"reading",phase==="quiz"&&quizCards.length>0&&!starting&&!feedbackLoading&&!error&&!feedbackError&&!lookup&&!backConfirm,productionMode?"long":"interactive");
   const [skillScore, setSkillScore] = useState<{ from: number; to: number } | null>(null);
   const [animatedScore, setAnimatedScore] = useState(0);
   const [animatedPct, setAnimatedPct] = useState(0);
@@ -407,6 +409,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
   };
 
   const handleScore = async (passed: boolean) => {
+    routineTouch();
     if (scoringRef.current) return;
     scoringRef.current = true;
 
@@ -739,7 +742,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
               <div className="mt-auto shrink-0 pb-safe">
                 {!revealed ? (
                   <button
-                    onClick={() => setRevealed(true)}
+                    onClick={() => { routineTouch(); setRevealed(true); }}
                     className="w-full py-4 bg-slate-800 text-white rounded-2xl font-black uppercase tracking-widest text-[11px] active:scale-95 transition-all shadow-sm"
                   >
                     Reveal Answer

@@ -1,4 +1,5 @@
 "use client";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 import { useState, useEffect, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import {signalWeakWordsMutation} from "@/lib/activityReads";
@@ -148,6 +149,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
   const [mnemonicCard, setMnemonicCard] = useState<QuizCard | null>(null);
   const [mnemonicLoading, setMnemonicLoading] = useState(false);
   const [mnemonicError, setMnemonicError] = useState<string | null>(null);
+  const routineTouch=useRoutinePractice(userId,"vocabulary",phase==="quiz"&&quizCards.length>0&&!starting&&!error&&!backConfirm&&!lookup&&!mnemonicCard&&!mnemonicLoading);
   const handleMnemonic = async (card: QuizCard) => {
     setMnemonicCard(card);
     if (card.mnemonic || mnemonicLoading) return;
@@ -334,6 +336,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
   };
 
   const handleAnswer = async (choice: string) => {
+    routineTouch();
     if (selected !== null || scoringRef.current) return;
     scoringRef.current = true;
     setSelected(choice);

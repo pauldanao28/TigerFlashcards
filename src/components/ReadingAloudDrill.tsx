@@ -1,4 +1,5 @@
 "use client";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 
 import { useEffect, useRef, useState } from "react";
 import { BookOpen, Check, RotateCcw, X } from "lucide-react";
@@ -51,6 +52,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const activeEpoch=activeId?view.state.passages[activeId]?.epoch:null;
   const identity=activeId&&activeEpoch?JSON.stringify([userId,activeId,activeEpoch]):null;
   const shadowActive=!!(ready&&session?.understood&&identity&&shadowIdentity===identity);
+  useRoutinePractice(userId,session?.understood?"speaking":"reading",!!(ready&&session&&!shadowActive&&!showShelf&&!generating&&!resolving&&!error&&!generatedRecovery),"long",identity??"");
   useEffect(()=>{
     if(shadowIdentity&&!shadowActive&&shadowGate.leave(shadowIdentity)){restoreLauncher.current=true;setShadowIdentity(null);}
   },[shadowIdentity,shadowActive,shadowGate]);
