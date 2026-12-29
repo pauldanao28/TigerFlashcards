@@ -163,7 +163,7 @@ function QuizzesInner() {
         </button>
 
         <button onClick={() => setShowReadingAloud(true)} className="bg-white rounded-2xl p-5 border-2 border-indigo-100 shadow-sm active:scale-95 transition-all text-left w-full">
-          <div className="flex items-center gap-4"><span className="text-3xl">🎤</span><div className="flex-1"><p className="font-black text-slate-900">Reading Aloud Drill · 音読</p><p className="text-xs text-slate-400 mt-0.5">20 Japanese words and phrases · hands-free microphone · instant matching</p></div><span className="text-slate-300 text-lg">›</span></div>
+          <div className="flex items-center gap-4"><span className="text-3xl">📖</span><div className="flex-1"><p className="font-black text-slate-900">Read Aloud · 音読</p><p className="text-xs text-slate-500 mt-0.5">Understand one passage · practice it aloud · count repeats</p></div><span className="text-slate-300 text-lg">›</span></div>
         </button>
 
         {/* Reading / Sentence Quiz */}
@@ -252,7 +252,7 @@ function QuizzesInner() {
 
       {/* Overlays */}
       {active && userId && showConversation && <ConversationSpeaking onClose={() => setShowConversation(false)} />}
-      {active && userId && showReadingAloud && <ReadingAloudDrill onClose={() => setShowReadingAloud(false)} />}
+      {active && userId && showReadingAloud && <ReadingAloudDrill key={userId} userId={userId} onClose={() => setShowReadingAloud(false)} />}
       {active && userId && showSentence && (
         <SentenceQuiz userId={userId} isAdmin={isAdmin} onClose={() => setShowSentence(false)} />
       )}
