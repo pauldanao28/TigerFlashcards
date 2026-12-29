@@ -1,4 +1,5 @@
 import { supabase } from "@/lib/supabase";
+import { rememberStudyGoalIds, studyGoalDay } from "@/lib/dailyStudyGoal";
 
 // Each grade is an immutable event, unlike user_scores, where later grades
 // supersede earlier card totals. Persist BEFORE sending so a PWA close cannot
@@ -79,6 +80,8 @@ export function flushReviewQueue(userId: string): Promise<{ flushed: number; rem
           // If the new SQL migration hasn't been applied, don't discard data.
           break;
         }
+        // Cache actual confirmed immutable ID before removing its outbox item.
+        if(event.passed&&Number.isFinite(Date.parse(event.reviewedAt)))rememberStudyGoalIds(userId,studyGoalDay(Date.parse(event.reviewedAt)),[event.id]);
         const current = readReviewQueue(userId);
         // Remove only the acknowledged event, preserving grades added mid-sync.
         if (!save(userId, current.filter(item => item.id !== event.id))) break;

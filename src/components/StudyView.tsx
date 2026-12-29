@@ -48,7 +48,7 @@ import { enqueueReview, flushReviewQueue, readReviewQueue } from "@/lib/offlineR
 import { useIsMiniViewport } from "@/lib/useMiniViewport";
 import { motion, AnimatePresence } from "framer-motion";
 import { Plus, History, Star, X, Menu, Zap, ExternalLink, Filter, Volume2, WifiOff, Check, ChartNoAxesColumn } from "lucide-react";
-const DAILY_GOAL = 10;
+import { DAILY_STUDY_GOAL as DAILY_GOAL, studyGoalDay, studyGoalBounds, studyGoalProgress, canonicalStudyEventId, rememberStudyGoalIds } from "@/lib/dailyStudyGoal";
 const MASTERY_MIN_TRIES = 5;
 const PRIORITY_CAP = 30;
 const MASTERED_GOAL = 20;
@@ -398,23 +398,50 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
   const [streak, setStreak] = useState(0);
   const [sessionStreak, setSessionStreak] = useState(0);
-  // Asia/Singapore, not device-local — same fixed day boundary the update_streak RPC
-  // and the rest of the app's daily resets already use, so this doesn't drift out of
-  // sync with the server's idea of "today" depending on the device's own timezone.
-  const _todaySg = typeof window !== "undefined"
-    ? new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" })
-    : "";
-  const _storedProgress = typeof window !== "undefined"
-    ? parseInt(localStorage.getItem("daily_progress_" + _todaySg) ?? "0", 10) || 0
-    : 0;
-  const [dailyProgress, setDailyProgress] = useState(Math.min(_storedProgress, DAILY_GOAL));
-  // Mastered Today and Review Target both have a real server-side source of truth
-  // (user_mastery_counts / user_review_counts, written via RPC) — fetched on mount
-  // below and then bumped optimistically alongside each RPC call, so both survive
-  // reloads and stay roughly in sync across devices within the day. Unlike
-  // dailyProgress (still localStorage-only), there's no reconstructing either from
-  // current card state alone — only the live transition tells you a mastery (or
-  // review) happened "today".
+  // Existing immutable remote IDs + queued IDs (never legacy unscoped progress).
+  const [goalSnapshot,setGoalSnapshot]=useState<{account:string;day:string;count:number;confirmed:number;pending:boolean;verified:boolean}|null>(null);
+  const goalKnownRef=useRef<{account:string;day:string;ids:string[];checked:number}|null>(null);
+  const goalDay=studyGoalDay();
+  const usableGoal=goalSnapshot?.account===user?.id&&goalSnapshot?.day===goalDay?goalSnapshot:null;
+  const dailyProgress=usableGoal?.count??0;
+  const refreshGoalLocal=useCallback((account:string)=>{
+    const day=studyGoalDay();
+    if(studyAccountRef.current!==account)return studyGoalProgress(day,[],[]);
+    let known=goalKnownRef.current;
+    if(!known||known.account!==account||known.day!==day)known={account,day,ids:[],checked:0};
+    const ids=rememberStudyGoalIds(account,day,known.ids);
+    goalKnownRef.current={...known,ids};
+    const progress=studyGoalProgress(day,ids,readReviewQueue(account));
+    setGoalSnapshot(old=>old?.account===account&&old.day===day&&old.count===progress.count&&old.confirmed===progress.confirmed&&old.pending===progress.pending&&old.verified===!!known.checked?old:{account,day,...progress,verified:!!known.checked});
+    return progress;
+  },[]);
+  useEffect(()=>{
+    const account=user?.id;if(!account||!active)return;
+    let cancelled=false,busy=false,lastAttempt=0;
+    const sync=async()=>{
+      if(cancelled||studyAccountRef.current!==account||!activeRef.current)return;
+      refreshGoalLocal(account);
+      if(!navigator.onLine||document.visibilityState!=="visible"||busy)return;
+      const day=studyGoalDay(),known=goalKnownRef.current;
+      if(known?.day===day&&known.checked&&Date.now()-known.checked<180000)return;
+      if(Date.now()-lastAttempt<15000)return;
+      busy=true;lastAttempt=Date.now();
+      try{
+        const {start,end}=studyGoalBounds(day);
+        const {data,error}=await supabase.from("study_review_events").select("id,client_event_id").eq("user_id",account).eq("passed",true).gte("reviewed_at",start).lt("reviewed_at",end).order("reviewed_at",{ascending:false}).order("id",{ascending:false}).limit(DAILY_GOAL).abortSignal(AbortSignal.timeout(10000));
+        if(error||cancelled||studyAccountRef.current!==account||day!==studyGoalDay())return;
+        const ids=rememberStudyGoalIds(account,day,(data??[]).map(canonicalStudyEventId));
+        goalKnownRef.current={account,day,ids,checked:Date.now()};
+        refreshGoalLocal(account);
+      }catch{/* Keep known IDs and queued events, not false verified zero. */}
+      finally{busy=false;}
+    };
+    const onStorage=(event:StorageEvent)=>{if(event.key?.includes(account))refreshGoalLocal(account);};
+    void sync();const timer=window.setInterval(()=>void sync(),15000);
+    window.addEventListener("focus",sync);window.addEventListener("online",sync);window.addEventListener("storage",onStorage);document.addEventListener("visibilitychange",sync);
+    return()=>{cancelled=true;window.clearInterval(timer);window.removeEventListener("focus",sync);window.removeEventListener("online",sync);window.removeEventListener("storage",onStorage);document.removeEventListener("visibilitychange",sync);};
+  },[user?.id,active,refreshGoalLocal]);
+  // Existing Mastered Today and Review Target counters remain independent.
   const [masteredToday, setMasteredToday] = useState(0);
   const [reviewsToday, setReviewsToday] = useState(0);
   type RetentionResult={sevenPass:number;sevenTotal:number;thirtyPass:number;thirtyTotal:number};
@@ -513,7 +540,14 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // just keeps counting up from wherever it was and never drops back to 0, so the
   // `=== DAILY_GOAL` check in handleScore could never fire again — permanently
   // freezing the streak at whatever it was the last time the page actually reloaded.
-  const progressDayRef = useRef(_todaySg);
+  const progressDayRef = useRef(goalDay);
+  const progressAccountRef=useRef(user?.id??null);
+  useEffect(()=>{
+    if(progressAccountRef.current!==user?.id||progressDayRef.current!==goalDay){
+      progressAccountRef.current=user?.id??null;progressDayRef.current=goalDay;
+      goalFired.current=false;streakRequestDay.current=null;confirmedStreakDayRef.current=null;lastCreditedStreakDayRef.current=null;
+    }
+  },[user?.id,goalDay]);
   const maxComboRef = useRef(0); // all-time best consecutive-correct streak, from DB
   const hasInteracted = useRef(false); // suppresses autoplay on first mount (tab switch)
   const vocabScoreRef = useRef<number>(0);
@@ -898,7 +932,6 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
               lastCreditedStreakDayRef.current = p.last_review_date ?? null;
             }
             if (p.last_review_date === todaySg) {
-              setDailyProgress(DAILY_GOAL);
               // A server-confirmed streak isn't proof that the recap appeared on
               // this device. If the RPC completed after a navigation, show it on
               // the next Pass unless the local recap was actually displayed.
@@ -914,6 +947,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
             if (confirmedStreakDayRef.current !== todaySg) {
               setStreak(p.streak_count || 0);
             }
+            if(p.last_review_date===todaySg)confirmedStreakDayRef.current=todaySg;
             maxComboRef.current = Math.max(maxComboRef.current, p.max_streak || 0);
             // Repair verified missed days using saved review events. The SQL migration
             // may not be deployed yet; in that case keep the existing streak as-is.
@@ -1057,6 +1091,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       }
       if(studyAccountRef.current!==user.id)return;
       setPendingSyncCount(scores.remaining + reviews.remaining);
+      refreshGoalLocal(user.id);
       if (scores.flushed + reviews.flushed > 0) {
         setJustSyncedCount(scores.flushed + reviews.flushed);
         setTimeout(() => setJustSyncedCount(null), 2200);
@@ -1078,7 +1113,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       window.removeEventListener("offline", handleOffline);
       document.removeEventListener("visibilitychange", handleVisible);
     };
-  }, [user?.id,markRetentionDirty]);
+  }, [user?.id,markRetentionDirty,refreshGoalLocal]);
 
   // --- 4. Card Fetching (Triggers when Deck is ready) ---
   function invalidateDeckForAccount(userId:string){
@@ -1362,6 +1397,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       pending = await flushReviewQueue(user.id);
       if(pending.flushed>0)markRetentionDirty(user.id);
     }
+    if(studyAccountRef.current!==user.id)return;
+    refreshGoalLocal(user.id);
     if (pending.remaining > 0) {
       console.warn("Daily streak pending review-event synchronization.");
       return;
@@ -1502,7 +1539,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       }
       void flushReviewQueue(user.id).then(({ remaining,flushed }) => {
         if(flushed>0)markRetentionDirty(user.id);
-        if(studyAccountRef.current===user.id)setPendingSyncCount(readScoreQueue(user.id).length + remaining);
+        if(studyAccountRef.current===user.id){setPendingSyncCount(readScoreQueue(user.id).length + remaining);refreshGoalLocal(user.id);}
       }).catch(error => console.warn("Review retry queued:", error));
 
       // Update the local history immediately; the queue is the durable backing
@@ -1575,14 +1612,13 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         // counting this pass, or today's first pass could never trigger the
         // goal-met/streak check at all.
         const todaySg = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-        const dayRolled = todaySg !== progressDayRef.current;
+        const dayRolled = todaySg !== progressDayRef.current || progressAccountRef.current!==user.id;
         if (dayRolled) {
           progressDayRef.current = todaySg;
-          goalFired.current = false;
+          progressAccountRef.current=user.id;
+          goalFired.current = false;streakRequestDay.current=null;confirmedStreakDayRef.current=null;
         }
-        const prog = (dayRolled ? 0 : dailyProgress) + 1;
-        setDailyProgress(prog);
-        try{localStorage.setItem("daily_progress_" + todaySg, String(prog));}catch{}
+        const prog = refreshGoalLocal(user.id).count;
         // >= rather than === — if prog ever overshoots exactly DAILY_GOAL (a rapid
         // double-grade race reading stale state, or dailyProgress already past it
         // from some prior desync), an exact-match check would never fire again for
@@ -1620,6 +1656,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           setStreakSyncing(true);
           setStreakSyncFailed(false);
           updateStreak().then((newStreak) => {
+            if(studyAccountRef.current!==user.id)return;
             if (newStreak == null || progressDayRef.current !== todaySg) {
               if (streakRequestDay.current === todaySg) streakRequestDay.current = null;
               setStreakSyncFailed(true);
@@ -1632,9 +1669,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
             }
           }).catch(error => {
             console.error("Streak update failed:", error);
+            if(studyAccountRef.current!==user.id)return;
             if (streakRequestDay.current === todaySg) streakRequestDay.current = null;
             setStreakSyncFailed(true);
-          }).finally(() => setStreakSyncing(false));
+          }).finally(() => {if(studyAccountRef.current===user.id)setStreakSyncing(false);});
         }
       }
 
@@ -1704,7 +1742,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       user,
       cards,
       language,
-      dailyProgress,
+      refreshGoalLocal,
       streak,
       sessionStreak,
       t,
@@ -1762,6 +1800,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     // Do not block a review or render; retry on visibility and periodically.
     const timer = window.setInterval(() => { void retry(); }, 15000);
     const onOnline = () => { void retry(); };
+    void retry();
     const onVisible = () => {
       if (document.visibilityState === "visible") void retry();
     };
@@ -3239,7 +3278,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
             {/* Daily Goal / Goal Met (Simple, No Background) */}
             <div className="flex flex-col items-center min-h-[32px] justify-center">
-              {dailyProgress < DAILY_GOAL ? (
+              {dailyProgress < DAILY_GOAL || (usableGoal?.confirmed??0)<DAILY_GOAL ? (
                 <div className="flex flex-col items-center">
                   <div className="w-24 h-1 bg-slate-200 rounded-full overflow-hidden mb-1.5">
                     <motion.div
@@ -3263,6 +3302,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                     </motion.span>
                     /{DAILY_GOAL}
                   </p>
+                  {(!usableGoal?.verified||usableGoal.pending||!isOnline)&&<span className="text-[9px] text-slate-500">{usableGoal?.pending?"Sync pending":!isOnline?"Offline":"Checking…"}</span>}
                 </div>
               ) : (
                 /* --- MINIMALIST STATUS --- */
