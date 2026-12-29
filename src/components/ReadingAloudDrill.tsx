@@ -6,7 +6,8 @@ import CustomSelect from "@/components/CustomSelect";
 import { authedFetch } from "@/lib/authedFetch";
 import { useAppAlert } from "@/context/AlertContext";
 import { READ_LEVELS, completeReadAloud, parseReadAloudPassage, parseReadAloudSession,
-  readAloudKey, setReadAloudTarget, type ReadAloudSession } from "@/lib/readAloudSession";
+  readAloudKey, setReadAloudTarget, readAloudShelfKey, parseReadAloudShelf, READ_ALOUD_SHELF_CAP,
+  saveReadAloudPassage, removeReadAloudPassage, readAloudPassageKey, type ReadAloudShelf, type SavedReadAloud, type ReadAloudSession } from "@/lib/readAloudSession";
 
 const durations = Array.from({ length: 5 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} min` }));
 const repeatOptions = Array.from({ length: 10 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} time${i ? "s" : ""}` }));
@@ -18,7 +19,15 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     try { return parseReadAloudSession(window.localStorage.getItem(key)); } catch { return null; }
   });
   const current = useRef(session);
+  const shelfKey = readAloudShelfKey(userId);
+  const [shelf, setShelf] = useState<ReadAloudShelf | null>(() => {
+    try { return parseReadAloudShelf(window.localStorage.getItem(shelfKey)); } catch { return null; }
+  });
+  const currentShelf = useRef(shelf);
+  const [showShelf, setShowShelf] = useState(false);
+  const [shelfMessage, setShelfMessage] = useState("");
   const pending = useRef<AbortController | null>(null);
+  const alive = useRef(true);
   const [level, setLevel] = useState(session?.level ?? "N4");
   const [minutes, setMinutes] = useState(session?.minutes ?? 2);
   const [target, setTarget] = useState(session?.target ?? 5);
@@ -29,7 +38,23 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const [showMeaning, setShowMeaning] = useState(false);
   const { showConfirm } = useAppAlert();
 
-  useEffect(() => () => { pending.current?.abort(); pending.current = null; }, []);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; pending.current?.abort(); pending.current = null; };
+  }, []);
+
+  function persistShelf(next: ReadAloudShelf): boolean {
+    try {
+      window.localStorage.setItem(shelfKey, JSON.stringify(next));
+      currentShelf.current = next;
+      setShelf(next);
+      setShelfMessage("");
+      return true;
+    } catch {
+      setShelfMessage("Could not save passages on this device. Your previous shelf is unchanged.");
+      return false;
+    }
+  }
 
   function persist(next: ReadAloudSession | null) {
     current.current = next;
@@ -39,6 +64,51 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
       else window.localStorage.removeItem(key);
       setStorageWarning(false);
     } catch { setStorageWarning(true); }
+    // If this passage has been saved, keep the shelf's copy at the same manual count.
+    const saved = currentShelf.current;
+    if (next && saved?.entries.some(entry => readAloudPassageKey(entry.session) === readAloudPassageKey(next))) {
+      const update = saveReadAloudPassage(saved, next, "", Date.now());
+      if (update) persistShelf(update);
+    }
+  }
+
+  function saveToShelf() {
+    const active = current.current, saved = currentShelf.current;
+    if (!active || !saved) return;
+    const next = saveReadAloudPassage(saved, active, topic, Date.now());
+    if (!next) {
+      setShowShelf(true);
+      setShelfMessage("Shelf is full. Remove a passage you choose before saving another.");
+      return;
+    }
+    if (persistShelf(next)) setShelfMessage("Saved on this device.");
+  }
+
+  async function resumeSaved(entry: SavedReadAloud) {
+    if (pending.current) return;
+    const active = current.current;
+    if (active && readAloudPassageKey(active) === readAloudPassageKey(entry.session)) { setShowShelf(false); return; }
+    if (active) {
+      const alreadySaved = currentShelf.current?.entries.some(item => JSON.stringify(item.session) === JSON.stringify(active));
+      if (!await showConfirm(alreadySaved ? "Switch to this saved passage? Your current passage remains on the shelf." : "Switch to this saved passage? Your current unsaved passage will be replaced. Save it to the shelf first to keep it.", { confirmLabel: "Switch passage" })) return;
+    }
+    if (!alive.current || pending.current || current.current !== active || !currentShelf.current?.entries.some(item => readAloudPassageKey(item.session) === readAloudPassageKey(entry.session))) return;
+    const latest = currentShelf.current.entries.find(item => readAloudPassageKey(item.session) === readAloudPassageKey(entry.session));
+    if (!latest) return;
+    persist(latest.session);
+    setLevel(latest.session.level);
+    setMinutes(latest.session.minutes);
+    setTarget(latest.session.target);
+    setTopic("");
+    setShowMeaning(false);
+    setShowShelf(false);
+    setError("");
+  }
+
+  async function deleteSaved(entry: SavedReadAloud) {
+    const key = readAloudPassageKey(entry.session);
+    if (!await showConfirm("Remove this saved passage from the shelf? Your active practice, if any, stays unchanged.", { confirmLabel: "Remove", danger: true })) return;
+    if (alive.current && currentShelf.current) persistShelf(removeReadAloudPassage(currentShelf.current, key));
   }
 
   async function generate() {
@@ -70,7 +140,11 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   }
 
   async function newPassage() {
-    if (!current.current || !await showConfirm("Start a new passage? This replaces your saved passage and repeat progress.", { confirmLabel: "New passage", danger: true })) return;
+    const active = current.current;
+    if (!active) return;
+    const alreadySaved = currentShelf.current?.entries.some(item => JSON.stringify(item.session) === JSON.stringify(active));
+    if (!await showConfirm(alreadySaved ? "Start a new passage? Your current passage and count remain on the shelf." : "Start a new passage? This replaces your unsaved current passage and repeat progress. Save it to the shelf first to keep it.", { confirmLabel: "New passage", danger: true })) return;
+    if (!alive.current || current.current !== active || pending.current) return;
     persist(null);
     setShowMeaning(false);
     setError("");
@@ -89,6 +163,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   }
   const finished = !!session && session.completed >= session.target;
   const learning = !!session && (!session.understood || showMeaning);
+  const savedActive = !!session && !!shelf?.entries.some(item => JSON.stringify(item.session) === JSON.stringify(session));
 
   return <div className="fixed inset-0 z-[250] overflow-y-auto bg-slate-50">
     <div className="mx-auto max-w-xl px-5 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(4rem,env(safe-area-inset-bottom))]">
@@ -96,6 +171,28 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
         <div><p className="text-xs font-black text-indigo-600">音読練習</p><h2 className="text-2xl font-black text-slate-900">Read Aloud</h2></div>
         <button type="button" onClick={onClose} disabled={generating} aria-label="Close reading drill" className="rounded-xl border bg-white p-3 disabled:opacity-50"><X size={20}/></button>
       </header>
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        <button type="button" aria-expanded={showShelf} disabled={generating} onClick={() => {setShowShelf(value => !value); setShelfMessage("");}} className="rounded-xl border bg-white px-3 py-2 text-sm font-bold text-indigo-700 disabled:opacity-50">
+          Saved passages ({shelf ? shelf.entries.length + "/" + READ_ALOUD_SHELF_CAP : "unavailable"})
+        </button>
+        {session && <button type="button" onClick={saveToShelf} disabled={!shelf || savedActive} className="rounded-xl border bg-white px-3 py-2 text-sm font-bold text-indigo-700 disabled:opacity-50">
+          {savedActive ? "Saved to shelf" : "Save to shelf"}
+        </button>}
+      </div>
+      {showShelf && <section className="mt-3 space-y-2 rounded-2xl border bg-white p-4" aria-label="Saved Read Aloud passages">
+        <p className="text-xs text-slate-500">Saved on this device for your account. Resume without generating again.</p>
+        {!shelf ? <p role="alert" className="text-sm text-amber-700">Saved passages cannot be read. Existing storage has not been replaced.</p> :
+          shelf.entries.length === 0 ? <p className="text-sm text-slate-500">No saved passages yet. Save a passage you want to practise again.</p> :
+          shelf.entries.map(entry => <div key={readAloudPassageKey(entry.session)} className="flex items-center gap-2 rounded-xl border p-3">
+            <button type="button" onClick={() => void resumeSaved(entry)} className="min-w-0 flex-1 text-left">
+              <p className="truncate text-sm font-bold text-slate-800">{entry.label}</p>
+              <p className="text-xs text-slate-500">{entry.session.level} · ~{entry.session.minutes} min · {entry.session.completed}/{entry.session.target} reads</p>
+              <p className="text-xs text-slate-500">Last practiced {new Date(entry.lastPracticed).toLocaleDateString()}</p>
+            </button>
+            <button type="button" onClick={() => void deleteSaved(entry)} aria-label={"Remove saved passage " + entry.label} className="rounded-lg border px-2 py-1 text-xs text-rose-700">Remove</button>
+          </div>)}
+      </section>}
+      {shelfMessage && <p role="status" className="mt-2 text-xs text-slate-600">{shelfMessage}</p>}
       {!session ? <section className="mt-7 space-y-4 rounded-2xl border bg-white p-5">
         <p className="text-sm text-slate-600">Understand one everyday Japanese passage, then read the whole passage aloud several times. No microphone needed.</p>
         <fieldset disabled={generating} className="space-y-4 disabled:opacity-70">
@@ -136,7 +233,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
           <button type="button" onClick={() => setShowMeaning(v => !v)} className="w-full rounded-xl border p-3 text-sm font-bold text-indigo-700"><BookOpen size={16} className="inline mr-2"/>{showMeaning ? "Hide study notes" : "Review meaning and vocabulary"}</button>
         </section>}
         <button type="button" onClick={newPassage} className="w-full rounded-xl border bg-white p-3 text-sm font-bold text-slate-700"><RotateCcw size={16} className="inline mr-2"/>New passage</button>
-        <p className="text-xs text-slate-500">Passage and progress are saved on this device for your account.</p>
+        <p className="text-xs text-slate-500">Your active passage and manual count stay on this device when you leave. Save to shelf to revisit it after starting another.</p>
       </div>}
       {storageWarning && <p role="alert" className="mt-4 text-sm text-amber-700">Device storage is unavailable. Your progress may not be saved when you close.</p>}
       {error && <p role="alert" className="mt-4 text-sm text-rose-700">{error}</p>}

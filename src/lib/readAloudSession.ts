@@ -58,3 +58,44 @@ export function completeReadAloud(session: ReadAloudSession): ReadAloudSession {
 export function setReadAloudTarget(session: ReadAloudSession, target: number): ReadAloudSession {
   return validTarget(target) && target >= session.completed ? { ...session, target } : session;
 }
+
+export const READ_ALOUD_SHELF_CAP = 5;
+export const readAloudShelfKey = (userId: string) => "flashkado:read-aloud-shelf:v1:" + encodeURIComponent(userId);
+export type SavedReadAloud = { session: ReadAloudSession; label: string; lastPracticed: number };
+export type ReadAloudShelf = { version: 1; entries: SavedReadAloud[] };
+
+// Exact passage content identifies a saved exercise, independently of its counter.
+export const readAloudPassageKey = (session: ReadAloudSession) =>
+  JSON.stringify(session.passage);
+export const emptyReadAloudShelf = (): ReadAloudShelf => ({ version: 1, entries: [] });
+export function parseReadAloudShelf(raw: string | null): ReadAloudShelf | null {
+  if (raw === null) return emptyReadAloudShelf();
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!isObject(value) || value.version !== 1 || !Array.isArray(value.entries) || value.entries.length > READ_ALOUD_SHELF_CAP) return null;
+    const entries: SavedReadAloud[] = [];
+    const seen = new Set<string>();
+    for (const entry of value.entries) {
+      if (!isObject(entry) || !nonempty(entry.label) || typeof entry.lastPracticed !== "number" ||
+          !Number.isFinite(entry.lastPracticed) || entry.lastPracticed < 0) return null;
+      const session = parseReadAloudSession(JSON.stringify(entry.session));
+      if (!session) return null;
+      const key = readAloudPassageKey(session);
+      if (seen.has(key)) return null;
+      seen.add(key);
+      entries.push({ session, label: entry.label, lastPracticed: entry.lastPracticed });
+    }
+    return { version: 1, entries };
+  } catch { return null; }
+}
+export function saveReadAloudPassage(shelf: ReadAloudShelf, session: ReadAloudSession, label: string, lastPracticed: number): ReadAloudShelf | null {
+  const key = readAloudPassageKey(session);
+  const existing = shelf.entries.find(entry => readAloudPassageKey(entry.session) === key);
+  if (!existing && shelf.entries.length >= READ_ALOUD_SHELF_CAP) return null;
+  const fallback = session.passage.text.split("\n")[0].slice(0, 48);
+  return { version: 1, entries: [{ session, label: existing?.label ?? (label.trim() || fallback), lastPracticed },
+    ...shelf.entries.filter(entry => readAloudPassageKey(entry.session) !== key)] };
+}
+export function removeReadAloudPassage(shelf: ReadAloudShelf, key: string): ReadAloudShelf {
+  return { version: 1, entries: shelf.entries.filter(entry => readAloudPassageKey(entry.session) !== key) };
+}
