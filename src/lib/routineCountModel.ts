@@ -51,3 +51,8 @@ export function createCountOutbox(storage:Storage,account:string){
 
 // Stable position sections (not time practiced): user explicitly marks completion.
 export function watchSectionIdentity(videoId:string,time:number){if(!/^[A-Za-z0-9_-]{11}$/.test(videoId)||!Number.isFinite(time)||time<0)return null;const index=Math.floor(time/180);return {index,key:videoId+":section:"+index};}
+
+// Existing passage identity + practice epoch + completed ordinal is shared by
+// normal full-passage repetition and Shadowing. A deliberate restart creates
+// a new practice epoch; replaying audio, toggling mode or notes never does.
+export function readAloudRepeatIdentity(passageId:string,epoch:string,ordinal:number){return passageId+":repeat:"+epoch+":"+ordinal;}

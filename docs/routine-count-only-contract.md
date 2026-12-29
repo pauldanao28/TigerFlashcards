@@ -16,3 +16,25 @@ This checkpoint adds inactive count model, unique receipt keys, owner/day separa
 Count transport, IDB atomic receipt journal, original JWT fence, bounded transaction append and snapshot reconciliation, five count bars and explicit revision-based target Save are now wired in the draft. Existing Study review queue dispatches dirty-source notification only (no additional grade write). Existing Weak rescue events are consumed. Confirmed counts and pending local activity are presented separately rather than risking a double count. New explicit activity source adapters remain to implement. This active-import draft is NOT release-ready without official count migration, full mapping, SQL and runtime tests, independent QA/review and guarded preview. No DB applied.
 
 Reader now has explicit Finish reading using its existing saved passage ID. Watcher has explicit Finish section with stable video ID and fixed 3-minute position section (not elapsed practice time), no autoplay or caption-tick credit. Existing playback/lookup preserved. Same section is one identity across days and transcript edits. Remaining explicit sources: Grammar quiz/Learn, Kana, applicable games, sentence/listening quiz, conversation direction, Read Aloud understanding/full repeat + Shadowing shared identity, Real Life explicit completion. Count SQL syntax corrected before any live action. Independent IDB fixture passed; exact new model and Watch identity fixture passed. Full source coverage and all integration verification still pending.
+
+
+## Source coverage checkpoint (Count-only)
+| Source | Completion trigger and immutable identity | Exclusions |
+| --- | --- | --- |
+| Study / Reflex | Existing immutable submitted review event; pass or fail, existing ten-pass streak stays separate | Know seed, flip, no new receipt writes |
+| Weak Words | Existing finalized rescue round and unique completed card IDs | Abandon/wrong-only, no extra grade writes |
+| Grammar Quiz | Actual choice or finalized writing grade, generated round UUID + question index | Open, reveal without writing grade |
+| Sentence Quiz | Self-grade, reading or attempted EN→JP production; same round UUID + question slot | Blank production, reveal, retry, no double skill credit |
+| Listening Quiz | Actual self-grade after reveal, round UUID + index | Open, TTS, replay, reveal |
+| Conversation | Successful existing answer check, round UUID + turn index, fixed direction | Empty input, failed feedback, retry |
+| Reader / Watcher | Explicit Finish saved passage or video section | Passive opening, playback, replay |
+| Read Aloud comprehension | Accepted existing understood action, passage SHA-256 ID | Meaning review/open |
+| Read Aloud / Shadowing | Accepted existing full repeat, shared passage + practice epoch + ordinal; Shadowing uses parent action only after all sentences | Audio playback, single sentence Next, notes, reset itself |
+| Real Life | Explicit Finish speaking attempt after reveal, append-only cache card ID + level + slot | Open, hint, reveal, skip |
+| Kana | Actual Got it/Missed grade after flip, quiz round + character slot | Chart, audio, flip, Skip |
+| Grammar Learn | Explicit Finish lesson on pattern ID | Opening list, example audio |
+| Listen & Pick / Speed Match / Survival | Actual clicked choice/answer (pass or fail), round UUID + spawned unit slot | Playback/replay, idle timer, falling/missed without answering |
+| Kanji Rain | Deliberate opposite-side pair attempt keyed by unique JP tile ID; once per spawned JP tile | Single tap, same-side selection, fall, duplicate retry |
+| Translate / Add Cards / generic Sensei / Color Focus | None | Utility and non-language activity are excluded |
+
+Explicit new receipts use only the durable account-scoped outbox; existing event/score logic is untouched. Receipt identity excludes date; Singapore day captured at actual action, with Read Aloud captured before awaited local acceptance. No new per-grade network operation and no time tracker or #5. Read Aloud comprehension/repeat count receipt is stored separately after accepted existing practice intent; crash/dual-store failure and concurrent real cross-device same-ordinal behavior require explicit integration QA. All source hooks present, but not a release candidate until integrated auth/batching/runtime and mounted source QA, official corrected count migration, independent exact review, and protected dummy staging build. No live DB or deployment.

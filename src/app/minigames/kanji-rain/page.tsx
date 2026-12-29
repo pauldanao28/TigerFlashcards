@@ -1,4 +1,5 @@
 "use client";
+import {recordRoutineCompletion} from "@/lib/routineCountClient";
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -78,6 +79,7 @@ export default function KanjiRainGame() {
   const [isNewBest, setIsNewBest] = useState(false);
 
   const cardsRef = useRef<Card[]>([]);
+  const creditedTiles=useRef(new Set<string>()),roundAccount=useRef<string|null>(null);
   const tilesRef = useRef<Tile[]>([]);
   const scoreRef = useRef(0);
   const correctCountRef = useRef(0);
@@ -202,6 +204,15 @@ export default function KanjiRainGame() {
     selectedRef.current = null;
     setSelectedTileId(null);
 
+    // A real JP/EN pair attempt (correct or incorrect) credits its JP tile
+    // once for this spawn, never single taps, same-side taps, or falling tiles.
+    if(selTile.side!==tile.side&&roundAccount.current){
+      const jpTile=selTile.side==="jp"?selTile:tile;
+      if(!creditedTiles.current.has(jpTile.tileId)){
+        creditedTiles.current.add(jpTile.tileId);
+        void recordRoutineCompletion(roundAccount.current,"kanji_rain",jpTile.tileId);
+      }
+    }
     if (selTile.cardId === tile.cardId) {
       setFlash((f) => ({ ...f, [tileId]: "correct", [selId]: "correct" }));
       setCorrectCount((n) => n + 1);
@@ -234,6 +245,7 @@ export default function KanjiRainGame() {
   }, []);
 
   const startGame = useCallback(() => {
+    roundAccount.current=userId;creditedTiles.current.clear();selectedRef.current=null;
     pendingPartnerRef.current.clear();
     setScore(0);
     setCombo(0);
@@ -244,7 +256,7 @@ export default function KanjiRainGame() {
     setSelectedTileId(null);
     setIsNewBest(false);
     setGameState("playing");
-  }, []);
+  }, [userId]);
 
   // Spawn loop
   useEffect(() => {

@@ -1,4 +1,6 @@
 "use client";
+import {recordRoutineCompletion} from "@/lib/routineCountClient";
+import {countDay,readAloudRepeatIdentity} from "@/lib/routineCountModel";
 
 import { useEffect, useRef, useState } from "react";
 import { BookOpen, Check, RotateCcw, X } from "lucide-react";
@@ -129,19 +131,32 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     if(!await showConfirm("Restart the repeat counter for this passage? The text, notes and target stay the same.",{confirmLabel:"Restart counter"}))return;
     await mutate({kind:"restart",observed,nextEpoch:crypto.randomUUID()},false,true);
   }
+  const completionBusy=useRef(false);
   async function understood(){
-    const p=observe(current());if(p&&ready&&normalCurrent()&&await mutate({kind:"understood",id:p.id,epoch:p.epoch}))setShowMeaning(false);
+    const p=observe(current());if(!p||p.understood||!ready||!normalCurrent()||completionBusy.current)return;
+    completionBusy.current=true;const day=countDay();
+    try{if(await mutate({kind:"understood",id:p.id,epoch:p.epoch})){setShowMeaning(false);await recordRoutineCompletion(userId,"read_aloud_understood",p.id,day);}}
+    finally{completionBusy.current=false;}
   }
-  function repeat(){if(!normalCurrent())return;const p=observe(current());if(p&&ready&&p.understood&&p.completed<p.target)void mutate({kind:"repeat",id:p.id,epoch:p.epoch});}
+  async function completeRepeat(shadowExpected?:string){
+    const p=observe(current());
+    if(completionBusy.current||!p||!ready||!p.understood||p.completed>=p.target||!(shadowExpected?shadowCurrent(shadowExpected):normalCurrent()))return false;
+    completionBusy.current=true;
+    const day=countDay(),unit=readAloudRepeatIdentity(p.id,p.epoch,p.completed+1);
+    try{
+      const accepted=await mutate({kind:"repeat",id:p.id,epoch:p.epoch},false,false,shadowExpected);
+      if(accepted)await recordRoutineCompletion(userId,"read_aloud_repeat",unit,day);
+      return accepted;
+    }finally{completionBusy.current=false;}
+  }
+  function repeat(){void completeRepeat();}
   function shadowCurrent(expected:string){
     const latest=sync.latest.current,p=observe(latest.state);
     return shadowGate.allowsShadow(expected,modeVersion)&&alive.current&&!closing.current&&latest.ready&&!latest.blocked&&latest.status!=="review"&&!!p&&p.understood&&JSON.stringify([userId,p.id,p.epoch])===expected;
   }
   async function completeShadowPass(expected:string){
-    if(!shadowCurrent(expected))return false;
-    const p=observe(current());if(!p||p.completed>=p.target)return false;
-    // The one existing synced repetition intent, only after every sentence.
-    return mutate({kind:"repeat",id:p.id,epoch:p.epoch},false,false,expected);
+    // Both normal and Shadowing full-pass completion use this same identity.
+    return completeRepeat(expected);
   }
   function changeTarget(value:string){if(!normalCurrent())return;const p=observe(current()),amount=Number(value);if(p&&ready)void mutate({kind:"target",id:p.id,epoch:p.epoch,target:amount});else setTarget(amount);}
   async function close(){

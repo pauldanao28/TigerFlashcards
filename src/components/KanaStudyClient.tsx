@@ -1,6 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useState,useRef } from "react";
+import { useAuth } from "@/context/AuthContext";
+import { startRoutineRound,completeRoutineRound,type RoutineRound } from "@/lib/routineCountRound";
 import { HIRAGANA_DATA, KATAKANA_DATA, type KanaCharacter } from "@/lib/kana";
 import Link from "next/link";
 import { ChevronLeft, Loader2 } from "lucide-react";
@@ -8,6 +10,8 @@ import { useAppAlert } from "@/context/AlertContext";
 
 export default function KanaStudyClient() {
   const { showAlert } = useAppAlert();
+  const {user}=useAuth();
+  const round=useRef<RoutineRound|null>(null),advancing=useRef(false);
   const [mode, setMode] = useState<"hiragana" | "katakana">("hiragana");
   const data = mode === "hiragana" ? HIRAGANA_DATA : KATAKANA_DATA;
 
@@ -32,15 +36,20 @@ export default function KanaStudyClient() {
     ) as KanaCharacter[];
     const shuffled = [...validKana].sort(() => Math.random() - 0.5);
 
+    round.current=startRoutineRound(user?.id??"");advancing.current=false;
     setShuffledData(shuffled);
     setCurrentIndex(0);
     setIsFlipped(false);
     setIsQuizMode(true);
   };
 
-  const nextCard = () => {
+  const nextCard = (graded:boolean) => {
+    if(!isFlipped||advancing.current)return;
+    advancing.current=true;
+    if(graded&&user?.id)completeRoutineRound(round.current,user.id,currentIndex,"kana");
     setIsFlipped(false);
     setTimeout(() => {
+      advancing.current=false;
       if (currentIndex < shuffledData.length - 1) {
         setCurrentIndex((prev) => prev + 1);
       } else {
@@ -225,17 +234,11 @@ export default function KanaStudyClient() {
               Exit Quiz
             </button>
 
-            {isFlipped && (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  nextCard();
-                }}
-                className="bg-white text-slate-900 px-10 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest shadow-xl hover:scale-105 active:scale-95 transition-all animate-in fade-in zoom-in duration-300"
-              >
-                Next Character →
-              </button>
-            )}
+            {isFlipped && <div className="flex flex-wrap gap-2 justify-center">
+              <button type="button" onClick={()=>nextCard(true)} className="bg-emerald-500 text-white px-4 py-3 rounded-xl text-xs font-black">Got it</button>
+              <button type="button" onClick={()=>nextCard(true)} className="bg-rose-500 text-white px-4 py-3 rounded-xl text-xs font-black">Missed</button>
+              <button type="button" onClick={()=>nextCard(false)} className="text-white/70 px-3 py-3 text-xs font-bold">Skip</button>
+            </div>}
           </div>
         </div>
       )}

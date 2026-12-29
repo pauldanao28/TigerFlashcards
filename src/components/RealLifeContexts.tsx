@@ -1,4 +1,5 @@
 "use client";
+import {recordRoutineCompletion} from "@/lib/routineCountClient";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronRight, Lightbulb, MessageCircle, Sparkles } from "lucide-react";
@@ -35,6 +36,7 @@ function ContextLane({ userId, cardId, level }: { userId: string; cardId: string
   const [index, setIndex] = useState(0);
   const [hint, setHint] = useState(false);
   const [revealed, setRevealed] = useState(false);
+  const [completed,setCompleted]=useState<Set<number>>(new Set());
   const active = useRef<AbortController | null>(null);
   const request = useCallback(async (action: "load" | "generate", expectedCount?: number) => {
     if (active.current) return;
@@ -113,6 +115,11 @@ function ContextLane({ userId, cardId, level }: { userId: string; cardId: string
           <p lang="ja" className="text-base font-bold">{context.answer}</p>
           <p className="text-xs">{context.meaning}</p>
           <p className="text-xs text-slate-500 dark:text-slate-300 leading-relaxed">{context.explanation}</p>
+          <button type="button" disabled={completed.has(index)||busy} onClick={async()=>{
+            // The cache is append-only for card + level; its existing slot is
+            // stable across devices and reloads. Reveal alone earns nothing.
+            if(await recordRoutineCompletion(userId,"real_life",cardId+":"+level+":"+index))setCompleted(prev=>new Set(prev).add(index));
+          }} className="w-full mt-2 rounded-xl bg-indigo-600 py-3 text-xs font-bold text-white disabled:opacity-50">{completed.has(index)?"Attempt saved":"Finish speaking attempt"}</button>
         </div>}
       </div>
       <button type="button" disabled={busy} onClick={() => {
