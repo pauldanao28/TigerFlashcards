@@ -27,7 +27,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const [generatedRecovery,setGeneratedRecovery]=useState<{id:string;practice:Practice}|null>(null);
   const [reviewRemovals,setReviewRemovals]=useState<string[]>([]),[reviewPreference,setReviewPreference]=useState<"local"|"cloud">("cloud"),[resolving,setResolving]=useState(false);
   const {showConfirm}=useAppAlert();
-  const ready=view.ready&&!view.blocked&&view.status!=="review";
+  const ready=view.ready&&!view.blocked&&view.status!=="review"&&(view.status!=="error"||!!view.state.active||view.state.shelf.length>0);
   const activeId=view.state.active;
   useEffect(()=>{setShowMeaning(false);setTopic("");if(session){setLevel(session.level);setMinutes(session.minutes);setTarget(session.target);}},[activeId]);
   useEffect(()=>{setReviewRemovals([]);setReviewPreference("cloud");},[view.blocked?.device,view.blocked?.seq]);
@@ -113,7 +113,11 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     const reviewed=sync.latest.current,op=reviewed.blocked;if(!op||resolving)return;
     const replacement=discard?{kind:"discard" as const}:reviewAction(reviewed.state,op,reviewRemovals,reviewPreference);
     if(!replacement){setShelfMessage("This change still conflicts. Choose a different resolution or keep the local backup.");return;}
-    const prompt=discard?"Discard this pending change from account sync? A recovery copy remains on this device.":"Apply this reviewed change to the account? Selected removals and any active passage replacement will be committed only if they still match what you see.";
+    const reviewedIntent=op.intent.kind==="review"?op.intent.action:op.intent;
+    const active=observe(reviewed.state);
+    const replacing=reviewedIntent.kind==="new"||reviewedIntent.kind==="import"&&reviewPreference==="local"||reviewedIntent.kind==="switch"||reviewedIntent.kind==="stop";
+    const tombstone=reviewedIntent.kind==="save"&&!!reviewed.state.tombstones[reviewedIntent.id];
+    const prompt=discard?"Discard this pending change from account sync? A recovery copy remains on this device.":`Apply this reviewed change to the account?${replacing&&active&&!active.saved?" Your current unsaved passage will be replaced.":""}${tombstone?" This passage was previously removed; you are explicitly saving it again.":""}${reviewRemovals.length?" The selected saved passages will be removed.":""} The change applies only if your practice still matches the reviewed state.`;
     if(!await showConfirm(prompt,{confirmLabel:discard?"Discard pending change":"Apply reviewed change",danger:true}))return;
     setResolving(true);
     try{await sync.resolve(op,replacement);if(alive.current)setShelfMessage("");}
@@ -133,7 +137,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
         <button type="button" onClick={()=>void close()} disabled={generating} aria-label="Close reading drill" className="rounded-xl border bg-white p-3 disabled:opacity-50"><X size={20}/></button>
       </header>
       <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border bg-white px-3 py-2 text-xs">
-        <span role="status" className={view.status==="error"||view.status==="review"?"text-amber-700":"text-slate-600"}>{labels[view.status]}</span>
+        <span role="status" className={view.status==="error"||view.status==="review"?"text-amber-700":"text-slate-600"}>{!view.ready&&view.status!=="error"?"Opening saved practice…":labels[view.status]}</span>
         {(view.status==="error"||view.status==="offline"||view.pending.length>0)&&<button type="button" onClick={sync.retry} className="font-bold text-indigo-700">Retry sync</button>}
       </div>
       {generatedRecovery&&<section className="mt-3 rounded-xl border border-amber-200 bg-white p-3"><p className="text-sm font-bold text-amber-700">New passage not saved yet</p><p lang="ja" className="mt-2 whitespace-pre-wrap break-words text-sm">{generatedRecovery.practice.passage.text}</p><button type="button" className="mt-2 rounded-xl bg-indigo-600 px-3 py-2 text-sm font-bold text-white" onClick={async()=>{if(await mutate({kind:"new",expected:null,...generatedRecovery},true,true))setGeneratedRecovery(null);}}>Retry local save</button></section>}

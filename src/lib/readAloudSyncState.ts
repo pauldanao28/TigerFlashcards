@@ -32,6 +32,7 @@ export async function passageId(passage:ReadAloudSession["passage"]):Promise<str
 }
 function validatePractice(value:unknown):Practice|null{
   if(!obj(value)||Object.keys(value).some(k=>!["epoch","level","minutes","target","completed","understood","passage","label"].includes(k))||!tokenOk(value.epoch)||typeof value.label!=="string"||!value.label.trim()||value.label.length>160)return null;
+  if(!obj(value.passage)||Object.keys(value.passage).some(k=>!["text","meaning","vocabulary","questions"].includes(k))||!Array.isArray(value.passage.vocabulary)||!value.passage.vocabulary.every(v=>obj(v)&&Object.keys(v).every(k=>["word","reading","meaning"].includes(k)))||!Array.isArray(value.passage.questions)||!value.passage.questions.every(q=>obj(q)&&Object.keys(q).every(k=>["question","answer"].includes(k))))return null;
   const session=parseReadAloudSession(JSON.stringify({version:1,level:value.level,minutes:value.minutes,target:value.target,completed:value.completed,understood:value.understood,passage:value.passage}));
   if(!session)return null;
   const {version:_,...fields}=session;
@@ -133,6 +134,7 @@ export function applyIntent(current:SyncState,intent:SyncIntent):{state:SyncStat
       if(!s.active||competing&&intent.resolution?.active==="local")s.active=incoming.active;
       prune(s);break;
     }
+    default:return conflict("Unknown local Read Aloud operation");
   }
   return syncBytes(s)>READ_ALOUD_SYNC_MAX_BYTES?conflict("Sync payload is too large; local work retained"):{state:s,conflict:null};
 }

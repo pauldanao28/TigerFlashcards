@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
 import {emptySyncState,passageId,parseSyncState,observe,replaySyncIntents,applyIntent,syncBytes} from "../src/lib/readAloudSyncState.ts";
 import {flushReadAloudIntents} from "../src/lib/readAloudSyncTransport.ts";
 import {appendIntent,acknowledgeOutbox,replaceBlockedIntent} from "../src/lib/readAloudSyncOutbox.ts";
@@ -156,4 +157,35 @@ test("legacy competing active must be chosen explicitly; unrelated saved data re
  assert.equal(applyIntent(s,useLocal).state.active,id);
  assert.equal(applyIntent(s,useCloud).state.active,s.active);
  assert.deepEqual(applyIntent(s,useLocal).state.shelf,s.shelf);
+});
+
+test("deep cloud validation rejects unknown passage fields and unknown local intent cannot be acknowledged",async()=>{
+ const {s,id}=await fresh();const malformed=structuredClone(s);malformed.passages[id].passage.extra="unknown";
+ assert.equal(await parseSyncState(malformed),null);
+ const out=replaySyncIntents(s,[op(deviceA,1,{kind:"unknown"})]);assert.equal(out.accepted,0);assert.ok(out.conflict);
+});
+test("delayed account read and revocation never publishes previous-account state after logout",async()=>{
+ const {s}=await fresh();let live=true,resolveRead,reads=0,localWrites=0,published=[];
+ let local={userId:"account",device:deviceA,nextSeq:1,confirmed:undefined,pending:[],legacyQueued:true,legacyAcknowledged:true};
+ const api={read:()=>{reads++;return new Promise(resolve=>resolveRead=resolve)},insert:async()=>{throw Error("unexpected")},update:async()=>{throw Error("unexpected")}};
+ const sync=createReadAloudCoordinator({userId:"account",api,local:async fn=>{const next=fn(local);if(next!==local)localWrites++;local=next;return local},isCurrent:()=>live,online:()=>true,onState:(state,status)=>published.push({state,status})});
+ const pending=sync.refresh();await new Promise(resolve=>setImmediate(resolve));assert.equal(reads,1);
+ live=false;const count=published.length;resolveRead({revision:1,schema_version:1,state:s});await pending;
+ assert.equal(published.length,count);assert.equal(localWrites,0);assert.equal(local.confirmed,undefined);sync.close();
+});
+
+test("actual Read Aloud entry wiring keeps explicit generation, auth revocation, account-local writes and batched sync",()=>{
+ const ui=readFileSync(new URL("../src/components/ReadingAloudDrill.tsx",import.meta.url),"utf8");
+ const hook=readFileSync(new URL("../src/lib/useReadAloudSync.ts",import.meta.url),"utf8");
+ const coordinator=readFileSync(new URL("../src/lib/readAloudSyncCoordinator.ts",import.meta.url),"utf8");
+ assert.equal((ui.match(/authedFetch\("\/api\/reader\/generate"/g)||[]).length,1);
+ assert.ok(ui.includes('onClick={generate}'));assert.ok(ui.includes('mutate({kind:"repeat",id:p.id,epoch:p.epoch})'));
+ assert.ok(ui.includes('mutate({kind:"new",expected:null,id,practice},true,true)'));
+ assert.ok(ui.includes('resolveConflict'));assert.ok(ui.includes('setGeneratedRecovery'));
+ assert.doesNotMatch(ui,/mutateReadAloudStorage|localStorage\.setItem/);
+ assert.ok(hook.includes('supabase.auth.onAuthStateChange(accountEvent)'));assert.ok(hook.includes('event==="SIGNED_OUT"'));
+ assert.ok(hook.includes('revoked.abort()'));assert.ok(hook.includes('mutateOutbox(userId'));
+ assert.ok(hook.includes('stored.legacyQueued?emptySyncState():await legacyToSyncState(backup)'));
+ assert.ok(coordinator.includes('SYNC_READ_TTL=180_000, SYNC_DELAY=30_000, SYNC_MAX_DELAY=60_000'));
+ assert.ok(coordinator.includes('if(accepted)arm()'));
 });

@@ -1,18 +1,16 @@
-# Read Aloud account sync – implementation checkpoint, not deployable
+# Read Aloud account sync – integration verification notes
 
-This branch is deliberately **not** the release candidate. The existing Read Aloud UI and local shelf continue unchanged. The SQL in docs is a draft, not a migration. Do not run it against production until reviewed and isolated RLS/CAS validation is complete. The I/O performance candidate is separate.
+Implementation: existing Read Aloud UI now uses account-scoped IndexedDB, legacy snapshot backup, validated compact state, pending device sequence, explicit conflicts, and the shared authenticated Supabase client. No existing table/function or scoring/generation behavior changed.
 
-## Implemented
-- readAloudSyncState: compact passage hashes, schema validation, practice epochs, explicit generation/switch/stop/save/remove/reset, shelf cap five, tombstones, device sequence deduplication. Stale conflicts preserve queue and state.
-- readAloudSyncTransport: bounded optimistic CAS with read/insert duplicate conflict and lost response replay.
-- readAloudSyncOutbox: account-keyed IndexedDB transaction, monotonic sequence and acknowledge exact device watermark, retained legacy backup, explicit replacement of blocked head only.
-- readAloudSyncLegacy: validates original localStorage keys, no writes to legacy keys, exact passage content and conservative historical progress merge.
-- readAloudSyncCoordinator: local-first batched queue, 30s trailing/60s max delay, 3m verified read TTL, single instance flight, no periodic polling, bounded retry and status. Injected local/transport/auth dependencies for tests.
-- readAloudSyncSupabase: own-row authenticated client adapter, account and revocation guard, 12s bounded reads/writes, no broad query.
+The exact generated migration `supabase/migrations/20261229103721_read_aloud_account_sync.sql` matches the reviewed SQL draft byte-for-byte. The SQL copy under docs exists solely for isolated RLS fixture; only the supabase/migrations path is migration-discovered. Do not run the production migration or deploy until independent Yui/Riku checks and the exact release gate.
 
-## Remaining critical release work
-1. Wire ReadingAloudDrill to the new coordinator only after verified auth account and valid legacy bootstrap. Keep original localStorage keys untouched as backup; prevent generation or mutation until coordinator is ready. On account change revoke signal/stop timers, handle same-account token refresh without resetting practice, account-scoped BroadcastChannel or storage event **local transaction** only (no cloud polling). On explicit close/switch/stop and hidden/reconnect flush best effort; no blocking unload requirement.
-2. Make conflicts visible: pending intent contains recoverable generated draft or legacy import. Never render an unresolved intent as synced; show current confirmed state alongside conflicting local text/progress and explicit discard/reapply or choose passage removal followed by safe CAS. Discard must be acknowledged as an intentional no-op at exact sequence; preserve raw backup. For a generated passage with remote conflict, stage via mutate(intent,true) to retain text; don't regenerate. For switch/delete confirmation capture observed epoch/progress/saved status *before* dialog opens, verify same in local transaction, remote CAS remains final guard.
-3. UI needs explicit synced/local/offline/error/review states, Retry, optional restart after completed, no last-practiced misleading date (current snapshot adapter sets zero; remove date UI or add validated informational timestamp). Preserve original visual structure and only existing deliberate AI generation API. No new model calls.
-4. Isolated DB validation: create exact migration file using project CLI (currently unavailable), only new table + own policies. Verify anon/other-auth read/insert/update denied, own row and stale CAS behavior, max fixture with PostgreSQL jsonb text length, no client delete or key/schema update, separate approval gate. No production queries while I/O alert active. Browser validation actual IDB multi-tab transaction, offline-close/reopen, signout and account switch, close/hidden best effort, failed response and conflict review. App project dependencies/full build not available in this execution context.
-5. Rebase scoped added paths on exact latest approved production SHA; candidate must remain isolated from pending I/O candidate until it is deployed. Independent Yui/Riku review before any release handoff. This draft is not owner acceptance or production completion.
+## Verification
+
+- `tests/readAloudSync.test.mjs`: synthetic state/CAS/device replay, legacy, offline, cap, stale remove/restart, explicit conflict resolution, no per-tap writes and fresh reopen.
+- `docs/read-aloud-sync-rls.test.mjs`: root isolated RLS/CAS checks; no live DB.
+- `docs/read-aloud-sync-idb.test.mjs`: actual local Chromium multi-context IndexedDB transaction, account separation, offline close/reopen and batched mocked CAS. Loopback only; no real user/account.
+- UI scope: explicit Generate only, manual repeat, target, understanding, save/re-add, switch/new/stop, remove/restart, conflict review and retry. Auth sign-out/mismatch immediately invalidates UI; account keys and pending outbox retained for same-user reopen.
+- Unresolved or failed cloud work retains device outbox and legacy keys. Sync status is not "Synced" until acknowledged. Explicit close best effort flush; durable outbox survives offline.
+- Remaining: independent scoped UI QA and actual browser fixture, exact staging build with approved migration sequencing. Production user data has not been touched.
+
+Shadowing is deliberately excluded.
