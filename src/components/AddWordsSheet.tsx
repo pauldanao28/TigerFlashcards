@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { Plus, Loader2, X } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import {pendingWordsOverlay,beginPendingWordsWrite,writePendingWords,capturePendingWordsRead,acceptsPendingWordsRead} from "@/lib/activityReads";
+import {samePendingWords,type PendingWordsTicket} from "@/lib/pendingWordsBadge";
 import { translations } from "@/lib/languages";
 import { useAddWords } from "@/hooks/useAddWords";
 import CustomSelect from "@/components/CustomSelect";
@@ -59,6 +61,13 @@ export default function AddWordsSheet({
   const [importBusy, setImportBusy] = useState(false);
   const [addSheetTab, setAddSheetTab] = useState<"word" | "paste" | "queue">(initialTab);
   const [pendingWords, setPendingWords] = useState<string[]>([]);
+  const [pendingReadyOwner,setPendingReadyOwner]=useState<string|null>(null);
+  const [queueSyncFailed,setQueueSyncFailed]=useState(false);
+  const [queueLoadFailed,setQueueLoadFailed]=useState(false);
+  const wordsRef=useRef<{userId:string;words:string[]}>({userId,words:[]});
+  const accountRef=useRef(userId);accountRef.current=userId;
+  const mountedRef=useRef(true);
+  useEffect(()=>{mountedRef.current=true;return()=>{mountedRef.current=false;};},[]);
   const [wordListText, setWordListText] = useState("");
   const [visibleViewport, setVisibleViewport] = useState<{ top: number; height: number } | null>(null);
 
@@ -82,73 +91,99 @@ export default function AddWordsSheet({
     };
   }, [open]);
 
-  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // Pre-populate from localStorage immediately, then reconcile with Supabase — same
-  // merge-on-load as the stats page, so the queue is consistent between both entry points.
-  useEffect(() => {
-    if (!userId) return;
-    let localWords: string[] = [];
-    try {
-      const stored = localStorage.getItem(`flashkado-word-list-${userId}`);
-      localWords = stored ? JSON.parse(stored) : [];
-      if (localWords.length > 0) setPendingWords(localWords);
-    } catch {
-      /* ignore */
+  const syncTimerRef=useRef<ReturnType<typeof setTimeout>|null>(null);
+  const scheduledRef=useRef<PendingWordsTicket|null>(null);
+  function installLocal(id:string,words:readonly string[],persist=true){
+    if(accountRef.current!==id)return;
+    const next=[...words];wordsRef.current={userId:id,words:next};
+    setPendingWords(previous=>samePendingWords(previous,next)?previous:next);
+    if(persist)try{localStorage.setItem(`flashkado-word-list-${id}`,JSON.stringify(next));}catch{}
+  }
+  function send(ticket:PendingWordsTicket){
+    void writePendingWords(ticket).then(success=>{
+      if(!mountedRef.current||accountRef.current!==ticket.userId)return;
+      const current=pendingWordsOverlay(ticket.userId);
+      if(current?.ticket===ticket)setQueueSyncFailed(!success&&current.status==="failed");
+      else if(!current)setQueueSyncFailed(false);
+    });
+  }
+  function clearScheduled(){
+    if(syncTimerRef.current!==null)clearTimeout(syncTimerRef.current);
+    syncTimerRef.current=null;
+    const ticket=scheduledRef.current;scheduledRef.current=null;return ticket;
+  }
+  // Always-mounted closed sheets do not repeatedly fetch or report an empty
+  // queue. Opening uses the exact local pending snapshot first; the original
+  // merge-on-load behavior remains for an account without an unconfirmed edit.
+  useEffect(()=>{
+    if(!userId||!open)return;
+    const id=userId;let cancelled=false;
+    setPendingReadyOwner(null);setQueueSyncFailed(false);setQueueLoadFailed(false);
+    const overlay=pendingWordsOverlay(id);
+    if(overlay){
+      installLocal(id,overlay.ticket.words);setPendingReadyOwner(id);setQueueSyncFailed(overlay.status==="failed");
+    }else{
+      let localWords:string[]=[],hasLocal=false,verified=false;
+      try{const raw=localStorage.getItem(`flashkado-word-list-${id}`),parsed=JSON.parse(raw??"null");if(Array.isArray(parsed)&&parsed.every(word=>typeof word==="string")){localWords=parsed;hasLocal=true;}}catch{}
+      installLocal(id,localWords,false);
+      const read=capturePendingWordsRead(id);
+      void(async()=>{
+        try{
+          const {data,error}=await supabase.from("profiles").select("pending_words").eq("id",id).abortSignal(AbortSignal.timeout(10000)).single();
+          if(cancelled||accountRef.current!==id||!read||!acceptsPendingWordsRead(read))return;
+          if(!error&&data){verified=true;installLocal(id,[...new Set([...(data.pending_words??[]),...localWords])]);}
+        }catch{}finally{
+          if(!cancelled&&accountRef.current===id){
+            const pending=pendingWordsOverlay(id);
+            if(pending){installLocal(id,pending.ticket.words);setQueueSyncFailed(pending.status==="failed");}
+            if(pending||verified||hasLocal)setPendingReadyOwner(id);else setQueueLoadFailed(true);
+          }
+        }
+      })();
     }
+    return()=>{
+      cancelled=true;
+      const ticket=clearScheduled();
+      // Preserve the old account's local edit on close/unmount. The writer
+      // verifies session identity before dispatch, and never clears a newer edit.
+      if(ticket?.userId===id)send(ticket);
+    };
+  },[userId,open]);
 
-    supabase
-      .from("profiles")
-      .select("pending_words")
-      .eq("id", userId)
-      .single()
-      .then(({ data }) => {
-        const dbWords: string[] = data?.pending_words ?? [];
-        const merged = [...new Set([...dbWords, ...localWords])];
-        setPendingWords(merged);
-        localStorage.setItem(`flashkado-word-list-${userId}`, JSON.stringify(merged));
-      });
-  }, [userId]);
+  useEffect(()=>{
+    if(open&&pendingReadyOwner===userId)onQueueCountChange?.(pendingWords.length);
+  },[open,pendingReadyOwner,userId,pendingWords.length,onQueueCountChange]);
+  useEffect(()=>{if(open)setAddSheetTab(initialTab);},[open,initialTab]);
+  useEffect(()=>{if(open&&addSheetTab==="queue")setWordListText(pendingWords.join("\n"));},[open,addSheetTab,pendingWords]);
 
-  useEffect(() => {
-    onQueueCountChange?.(pendingWords.length);
-  }, [pendingWords.length, onQueueCountChange]);
-
-  useEffect(() => {
-    if (open) setAddSheetTab(initialTab);
-  }, [open, initialTab]);
-
-  useEffect(() => {
-    if (open && addSheetTab === "queue") setWordListText(pendingWords.join("\n"));
-  }, [open, addSheetTab, pendingWords]);
-
-  const syncWordList = (newList: string[]) => {
-    setPendingWords(newList);
-    localStorage.setItem(`flashkado-word-list-${userId}`, JSON.stringify(newList));
-    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
-    syncTimerRef.current = setTimeout(() => {
-      supabase.from("profiles").update({ pending_words: newList }).eq("id", userId)
-        .then(({ error: e }) => { if (e) console.error("[DB word-list sync]", e.code, e.message); });
-    }, 1000);
+  function stageWords(newList:string[]):PendingWordsTicket|null{
+    if(accountRef.current!==userId||pendingReadyOwner!==userId)return null;
+    const overlay=pendingWordsOverlay(userId);
+    const current=wordsRef.current.userId===userId?wordsRef.current.words:[];
+    if(samePendingWords(current,newList)&&!overlay)return null; // observation/no edit
+    installLocal(userId,newList);
+    setQueueSyncFailed(false);
+    return beginPendingWordsWrite(userId,newList);
+  }
+  const syncWordList=(newList:string[])=>{
+    const ticket=stageWords(newList);if(!ticket)return;
+    clearScheduled();scheduledRef.current=ticket;
+    syncTimerRef.current=setTimeout(()=>{if(scheduledRef.current!==ticket)return;clearScheduled();send(ticket);},1000);
   };
-
-  // Cancel any pending debounce and write immediately — used when closing the sheet or
-  // adding to the deck, so a quick close/click right after typing can't lose the edit.
-  const flushWordList = (newList: string[]) => {
-    setPendingWords(newList);
-    localStorage.setItem(`flashkado-word-list-${userId}`, JSON.stringify(newList));
-    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
-    supabase.from("profiles").update({ pending_words: newList }).eq("id", userId)
-      .then(({ error: e }) => { if (e) console.error("[DB word-list flush]", e.code, e.message); });
+  const flushWordList=(newList:string[])=>{
+    const ticket=stageWords(newList);const scheduled=clearScheduled();
+    if(ticket)send(ticket);else if(scheduled?.userId===userId)send(scheduled);
   };
-
-  const closeAndFlush = () => {
-    flushWordList(wordListText.split("\n").map((w) => w.trim()).filter(Boolean));
+  const closeAndFlush=()=>{
+    // The Word/Paste tabs have no queue textarea. Do not overwrite an existing
+    // queue with the empty initial string merely because the sheet was closed.
+    if(addSheetTab==="queue"&&pendingReadyOwner===userId)flushWordList(wordListText.split("\n").map(w=>w.trim()).filter(Boolean));
+    else {const ticket=clearScheduled();if(ticket?.userId===userId)send(ticket);}
     onClose();
   };
 
   const importCards = async (inputLines: string[], source: "word" | "paste" | "queue") => {
-    if (loading || importBusy) return;
+    if (loading || importBusy || source==="queue"&&pendingReadyOwner!==userId) return;
     const lines = [...new Set(inputLines.map(line => line.trim()).filter(Boolean))];
     if (!lines.length) return;
     setImportBusy(true);
@@ -298,13 +333,14 @@ export default function AddWordsSheet({
               {addSheetTab === "queue" && (
                 <div className="flex flex-col gap-3">
                   <div className="flex items-center justify-between">
-                    <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">{pendingWords.length} word{pendingWords.length !== 1 ? "s" : ""} queued · one per line</p>
-                    <button onClick={() => { flushWordList([]); setWordListText(""); }} className="text-[10px] font-black text-rose-400 hover:text-rose-500 uppercase tracking-widest">Clear all</button>
+                    <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">{pendingReadyOwner!==userId?(queueLoadFailed?"Queue unavailable · reopen to retry":"Loading queue…"):`${pendingWords.length} word${pendingWords.length!==1?"s":""} queued · one per line`}</p>
+                    <button disabled={pendingReadyOwner!==userId} onClick={() => { flushWordList([]); setWordListText(""); }} className="text-[10px] font-black text-rose-400 hover:text-rose-500 uppercase tracking-widest">Clear all</button>
                   </div>
+                  {queueSyncFailed&&<div role="status" className="flex items-center justify-between gap-2 rounded-xl bg-amber-50 p-2 text-xs text-amber-800"><span>Queue saved locally. Account sync failed.</span><button type="button" className="font-bold" onClick={()=>flushWordList(wordsRef.current.words)}>Retry sync</button></div>}
                   <textarea
                     value={wordListText}
                     onChange={(e) => setWordListText(e.target.value)}
-                    onBlur={(e) => syncWordList(e.target.value.split("\n").map((w) => w.trim()).filter(Boolean))}
+                    disabled={pendingReadyOwner!==userId} onBlur={(e) => syncWordList(e.target.value.split("\n").map((w) => w.trim()).filter(Boolean))}
                     rows={10}
                     className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-sm text-slate-800 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 transition-all resize-none font-mono leading-relaxed"
                     placeholder={"食べる\n勉強\n彼女\n…"}
@@ -326,7 +362,7 @@ export default function AddWordsSheet({
                     void importCards(wordListText.split("\n").map(w => w.trim()).filter(Boolean), "queue");
                   }
                 }}
-                disabled={loading || importBusy || !(addSheetTab === "word" ? input.trim() : addSheetTab === "paste" ? batchInput.trim() : wordListText.trim())}
+                disabled={loading || importBusy || addSheetTab==="queue"&&pendingReadyOwner!==userId || !(addSheetTab === "word" ? input.trim() : addSheetTab === "paste" ? batchInput.trim() : wordListText.trim())}
                 className="w-full min-h-12 py-3 bg-indigo-600 text-white rounded-2xl font-black text-sm uppercase tracking-widest active:scale-[0.98] disabled:opacity-40 flex items-center justify-center gap-2 shadow-sm"
               >
                 {loading || importBusy

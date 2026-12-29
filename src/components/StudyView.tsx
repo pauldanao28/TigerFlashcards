@@ -40,6 +40,8 @@ import AddWordsSheet from "@/components/AddWordsSheet";
 import { FlashcardData } from "@/lib/types";
 import { getRecentlyReviewedPeek } from "@/lib/recentlyReviewedPeek";
 import { upsertScoreOrQueue, flushScoreQueue, readScoreQueue } from "@/lib/offlineScoreQueue";
+import {readWeakIds,signalWeakWordsMutation,WEAK_WORDS_UPDATED,reconcileStreakCached,invalidateStreak,invalidateBadges,checkBadgesCached,takeAwardedBadges} from "@/lib/activityReads";
+import {createMutationCoalescer,sgActivityDay} from "@/lib/activityReadCache";
 import { createStudyScoreFence, type StudyScorePayload } from "@/lib/studyScoreFence";
 import { enqueueReview, flushReviewQueue, readReviewQueue } from "@/lib/offlineReviewQueue";
 import { useIsMiniViewport } from "@/lib/useMiniViewport";
@@ -417,7 +419,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   type RetentionResult={sevenPass:number;sevenTotal:number;thirtyPass:number;thirtyTotal:number};
   const [retentionByAccount,setRetentionByAccount]=useState<{userId:string;value:RetentionResult}|null>(null);
   const returnRetention=retentionByAccount?.userId===user?.id?retentionByAccount?.value:null;
-  const markRetentionDirty=useCallback((userId:string)=>retentionReadGate.current.invalidate(userId),[]);
+  const markRetentionDirty=useCallback((userId:string)=>{retentionReadGate.current.invalidate(userId);invalidateStreak(userId);invalidateBadges(userId);},[]);
   const refreshReturnRetention=useCallback(async(force=false)=>{
     if(!user?.id||!activeRef.current||!navigator.onLine)return;
     const id=user.id,gate=retentionReadGate.current,ticket=gate.begin(id,STUDY_RETENTION_TTL_MS,force,true);
@@ -659,7 +661,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // clears and disables the other rather than silently returning nothing.
   const [statusFilters, setStatusFilters] = useState<("leech" | "strugglingToday" | "slowReflex")[]>([]);
   const statusFilterKey = statusFilters.join(",");
-  const [strugglingTodayIds, setStrugglingTodayIds] = useState<Set<string>>(new Set());
+  const [strugglingSnapshot,setStrugglingSnapshot]=useState<{userId:string;day:string;ids:Set<string>}|null>(null);
+  const struggleDay=sgActivityDay();
+  const strugglingTodayIds=useMemo(()=>strugglingSnapshot&&strugglingSnapshot.userId===user?.id&&strugglingSnapshot.day===struggleDay?strugglingSnapshot.ids:new Set<string>(),[strugglingSnapshot,user?.id,struggleDay]);
   const leechIds = useMemo(() => {
     const ids = new Set<string>();
     for (const c of cards) {
@@ -910,12 +914,12 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
             maxComboRef.current = Math.max(maxComboRef.current, p.max_streak || 0);
             // Repair verified missed days using saved review events. The SQL migration
             // may not be deployed yet; in that case keep the existing streak as-is.
-            void supabase.rpc("reconcile_study_streak").then(({ data: reconciled, error }) => {
-              if (!cancelled && !error && typeof reconciled === "number" &&
+            void reconcileStreakCached(user.id).then(reconciled => {
+              if (!cancelled && studyAccountRef.current===user.id &&
                   confirmedStreakDayRef.current !== todaySg) {
                 setStreak(reconciled);
               }
-            });
+            }).catch(()=>{});
     
             // Hint Logic
             let firstTimerHint = false;
@@ -1013,26 +1017,23 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     };
   }, [active, environmentFailed, user?.id]);
 
-  // Card ids failed 3+ times today (Asia/Singapore calendar date) — backs the
-  // "Struggling Today" trouble filter. Same table/threshold as the Cards page's
-  // Struggling Today list, just reduced to a Set of ids for the filter check.
-  useEffect(() => {
-    if (!user) return;
-    const fetchStrugglingToday = async () => {
-      const sgToday = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-      const { data, error } = await supabase
-        .from("daily_struggles")
-        .select("card_id")
-        .eq("user_id", user.id)
-        .eq("struggle_date", sgToday)
-        .gte("fail_count", 3);
-      if (error) { console.error("Error fetching struggling-today ids:", error); return; }
-      setStrugglingTodayIds(new Set((data ?? []).map((d) => d.card_id)));
+  // Only active Study needs this exact daily filter. Bursts of recorded misses
+  // coalesce; a successful mutation invalidates the account+Singapore day key.
+  useEffect(()=>{
+    if(!user?.id||!active)return;
+    const id=user.id;let cancelled=false;
+    const fetchIds=()=>{
+      if(cancelled||!activeRef.current||studyAccountRef.current!==id||!navigator.onLine||document.visibilityState!=="visible")return;
+      const day=sgActivityDay();
+      void readWeakIds(id,day).then(ids=>{
+        if(!cancelled&&activeRef.current&&studyAccountRef.current===id&&day===sgActivityDay())setStrugglingSnapshot({userId:id,day,ids:new Set(ids)});
+      }).catch(error=>{if(!cancelled)console.warn("Struggling IDs unavailable:",error);});
     };
-    fetchStrugglingToday();
-    window.addEventListener("focus", fetchStrugglingToday);
-    return () => window.removeEventListener("focus", fetchStrugglingToday);
-  }, [user]);
+    const burst=createMutationCoalescer(fetchIds);
+    const onMutation=(event:Event)=>{const detail=(event as CustomEvent<{userId:string;day:string}>).detail;if(detail?.userId===id&&detail.day===sgActivityDay())burst.schedule();};
+    fetchIds();window.addEventListener("focus",fetchIds);window.addEventListener("online",fetchIds);window.addEventListener(WEAK_WORDS_UPDATED,onMutation);document.addEventListener("visibilitychange",fetchIds);
+    return()=>{cancelled=true;burst.cancel();window.removeEventListener("focus",fetchIds);window.removeEventListener("online",fetchIds);window.removeEventListener(WEAK_WORDS_UPDATED,onMutation);document.removeEventListener("visibilitychange",fetchIds);};
+  },[user?.id,active,struggleDay]);
 
   // Keeps isOnline in sync with the browser's own connectivity signal, and seeds
   // pendingSyncCount from whatever's already queued (e.g. from a previous offline
@@ -1047,7 +1048,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         flushReviewQueue(user.id),
       ]);
       if(reviews.flushed>0)markRetentionDirty(user.id);
-      if(scores.flushed>0){
+      if(scores.flushed>0){invalidateBadges(user.id);
         invalidateDeckForAccount(user.id);
         if(activeRef.current&&studyAccountRef.current===user.id)refreshDeckRef.current();
       }
@@ -1092,7 +1093,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     if(deckReadGate.current.cancel(scope))_studyScoreFence.deferIfPending(scope,true);
     invalidateCardsTabSnapshot(payload.user_id);
     const canSend=()=>scoreMountedRef.current&&studyAccountRef.current===payload.user_id;
-    void upsertScoreOrQueue(payload.user_id,payload,canSend).then(()=>{
+    void upsertScoreOrQueue(payload.user_id,payload,canSend).then(result=>{
+      if(!result.queued)invalidateBadges(payload.user_id);
       if(canSend())setPendingSyncCount(readScoreQueue(payload.user_id).length+readReviewQueue(payload.user_id).length);
     }).catch(error=>console.warn("Score write remains unverified:",error)).finally(()=>{
       const deferred=_studyScoreFence.settle(ticket);
@@ -1365,6 +1367,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       .abortSignal(AbortSignal.timeout(10000));
     if (error) { console.error("Error updating streak:", error); return; }
     const newStreak = data as number;
+    if(studyAccountRef.current!==user.id)return;
     confirmedStreakDayRef.current = singaporeDay();
     lastCreditedStreakDayRef.current = singaporeDay();
     setStreak(newStreak);
@@ -1372,15 +1375,16 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     // Goal-met is the natural celebratory moment for a streak/mastery badge check —
     // see also Dashboard.tsx's on-load check, which catches badges (mastery, JLPT,
     // friends) that don't require hitting today's goal at all.
-    supabase.rpc("check_and_award_badges").then(({ data: newBadges, error: badgeErr }) => {
-      if (badgeErr) { console.error("Error checking badges:", badgeErr.message); return; }
-      const keys = (newBadges ?? []).map((b: { badge_key: string }) => b.badge_key);
+    invalidateStreak(user.id);
+    void checkBadgesCached(user.id,true).then(()=>{
+      if(studyAccountRef.current!==user.id||!activeRef.current)return;
+      const keys=takeAwardedBadges(user.id);
       if (keys.length > 0) setBadgeQueue((prev) => [...prev, ...keys]);
       for (const key of keys) {
         const level = JLPT_BADGE_LEVELS[key];
         if (level) enqueueExtra({ kind: "jlpt", level }, key);
       }
-    });
+    }).catch(error=>console.error("Error checking badges:",error));
     return newStreak;
   };
 
@@ -1422,24 +1426,15 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       // same pattern as mastery counts.
       if (!isPass) {
         supabase.rpc("record_daily_struggle", { target_user_id: user.id, target_card_id: currentCard.id })
-          .then(async ({ error }) => {
+          .then(({ error }) => {
             if (error) { console.error("Error recording daily struggle:", error); return; }
-            // BottomNav refreshes its weak-word count without adding another
-            // heavy deck query or changing score/offline syncing.
-            window.dispatchEvent(new Event("flashkado:weak-words-updated"));
-            // Refresh the Focus filter as soon as a miss is saved, rather than
-            // requiring the learner to leave Study or switch browser tabs.
-            const sgToday = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-            const { data, error: refreshError } = await supabase.from("daily_struggles")
-              .select("card_id").eq("user_id", user.id).eq("struggle_date", sgToday).gte("fail_count", 3);
-            if (refreshError) { console.error("Error refreshing struggling words:", refreshError); return; }
-            setStrugglingTodayIds(new Set((data ?? []).map((row) => row.card_id)));
+            signalWeakWordsMutation(user.id);
           });
         // Separate call, not a param on record_daily_struggle — keeps that function's
         // signature untouched. Purely informational tag; doesn't affect fail_count.
         if (reflexMode) {
           supabase.rpc("bump_reflex_struggle", { target_user_id: user.id, target_card_id: currentCard.id })
-            .then(({ error }) => { if (error) console.error("Error bumping reflex struggle:", error); });
+            .then(({ error }) => { if (error) console.error("Error bumping reflex struggle:", error); else signalWeakWordsMutation(user.id); });
         }
       }
 
