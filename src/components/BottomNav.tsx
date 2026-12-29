@@ -1,5 +1,5 @@
 "use client";
-import { Suspense, useEffect, useState, useRef } from "react";
+import { Suspense, useEffect, useState, useRef, useCallback } from "react";
 import Link from "next/link";
 import { AnimatePresence } from "framer-motion";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -96,6 +96,16 @@ function BottomNavInner() {
   const [streak, setStreak] = useState(0);
   const [weakBadge,setWeakBadge]=useState<{userId:string;day:string;count:number}|null>(null);
   const weakAccountRef=useRef(user?.id);weakAccountRef.current=user?.id;
+  const weakReadVersion=useRef(0);
+  const refreshWeakBadge=useCallback(async(id:string,day:string,current:()=>boolean)=>{
+    const version=++weakReadVersion.current;
+    try{
+      const progress=await readWeakRescueProgress(id,day,()=>getReadAccessToken(id));
+      if(version!==weakReadVersion.current||!current()||weakAccountRef.current!==id||day!==sgActivityDay())return;
+      const count=progress.remaining.length;
+      setWeakBadge(previous=>previous?.userId===id&&previous.day===day&&previous.count===count?previous:{userId:id,day,count});
+    }catch{/* do not replace a verified snapshot with a failed read */}
+  },[getReadAccessToken]);
   const weakWordsCount=weakBadge&&weakBadge.userId===user?.id&&weakBadge.day===sgActivityDay()?weakBadge.count:null;
   const [pendingWordsCount, setPendingWordsCount] = useState<number | null>(null);
   // Preload the three primary routes while the user is on any one of them.
@@ -137,10 +147,7 @@ function BottomNavInner() {
     const fetchWeak=()=>{
       if(cancelled||!SHOW_ON.has(path)||document.visibilityState!=="visible"||!navigator.onLine)return;
       const day=sgActivityDay(),id=user.id;
-      void readWeakRescueProgress(id,day,()=>getReadAccessToken(id)).then(progress=>{
-        const count=progress.remaining.length;
-        if(!cancelled&&weakAccountRef.current===id&&day===sgActivityDay())setWeakBadge(previous=>previous?.userId===id&&previous.day===day&&previous.count===count?previous:{userId:id,day,count});
-      }).catch(()=>{});
+      void refreshWeakBadge(id,day,()=>!cancelled);
     };
     const weakBurst=createMutationCoalescer(fetchWeak);
     const retryRescue=()=>{if(!cancelled&&weakAccountRef.current===user.id&&document.visibilityState==="visible")void flushWeakRescueRounds(user.id,()=>getReadAccessToken(user.id),()=>!cancelled&&weakAccountRef.current===user.id).catch(()=>0)};
@@ -174,22 +181,24 @@ function BottomNavInner() {
       weakBurst.cancel();
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [user?.id, loading, path, getReadAccessToken]);
+  }, [user?.id, loading, path, getReadAccessToken, refreshWeakBadge]);
 
-  // Load the remaining user details only when Quick Actions opens.
-  // The lightweight pending/weak counters above populate the central badge.
+  // Load remaining details only when Quick Actions opens. Both badge paths
+  // read the same rescue remaining snapshot, not the raw struggle count.
   useEffect(() => {
-    if (!showQuickActions || !user) return;
-    (async () => {
-      const todaySg=sgActivityDay();
-      const [{data:profile},weakCount]=await Promise.all([
-        supabase
-          .from("profiles")
-          .select("is_admin, blocked_words, avatar_url, referral_code, streak_count, pending_words")
-          .eq("id", user.id)
-          .single(),
-        readWeakCount(user.id,todaySg).catch(()=>null),
-      ]);
+    if (!showQuickActions || !user?.id || loading) return;
+    const id=user.id,todaySg=sgActivityDay();let cancelled=false;
+    const current=()=>!cancelled&&weakAccountRef.current===id;
+    // Fetch independently of the slower profile details so a delayed
+    // profile cannot overwrite a newer rescue result.
+    void refreshWeakBadge(id,todaySg,current);
+    void (async () => {
+      const {data:profile}=await supabase
+        .from("profiles")
+        .select("is_admin, blocked_words, avatar_url, referral_code, streak_count, pending_words")
+        .eq("id", id)
+        .single();
+      if(!current())return;
       if (profile) {
         setIsAdmin(!!profile.is_admin);
         setBlocklist(profile.blocked_words || []);
@@ -198,9 +207,9 @@ function BottomNavInner() {
         setStreak(profile.streak_count || 0);
         setPendingWordsCount((profile.pending_words || []).length);
       }
-      if(typeof weakCount==="number"&&weakAccountRef.current===user.id&&todaySg===sgActivityDay())setWeakBadge(previous=>previous?.userId===user.id&&previous.day===todaySg&&previous.count===weakCount?previous:{userId:user.id,day:todaySg,count:weakCount});
-    })();
-  }, [showQuickActions, user]);
+    })().catch(()=>{});
+    return()=>{cancelled=true};
+  }, [showQuickActions,user?.id,loading,refreshWeakBadge]);
 
   if (!SHOW_ON.has(path)) return null;
   // Hidden in the mini popup player, and on Study specifically once a desktop

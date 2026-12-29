@@ -1,4 +1,5 @@
-import { supabase } from "@/lib/supabase";
+import { supabase, createScopedReadClient } from "@/lib/supabase";
+import { scopedReadToken } from "@/lib/cardsCriticalRead";
 import { rememberStudyGoalIds, studyGoalDay } from "@/lib/dailyStudyGoal";
 
 // Each grade is an immutable event, unlike user_scores, where later grades
@@ -65,32 +66,65 @@ export function flushReviewQueue(userId: string): Promise<{ flushed: number; rem
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       return { flushed: 0, remaining: readReviewQueue(userId).length };
     }
+    const events=readReviewQueue(userId);
+    if(!events.length)return {flushed:0,remaining:0};
     let flushed = 0;
-    for (const event of readReviewQueue(userId)) {
-      try {
-        const { error } = await timeout(supabase.rpc("record_study_review_queued", {
-          p_card_id: event.cardId,
-          p_direction: event.direction,
-          p_passed: event.passed,
-          p_event_id: event.id,
-          p_reviewed_at: event.reviewedAt,
-        }), 6000);
-        if (error) {
-          console.error("Review event remains queued:", error.message);
-          // If the new SQL migration hasn't been applied, don't discard data.
-          break;
-        }
-        // Cache actual confirmed immutable ID before removing its outbox item.
-        if(event.passed&&Number.isFinite(Date.parse(event.reviewedAt)))rememberStudyGoalIds(userId,studyGoalDay(Date.parse(event.reviewedAt)),[event.id]);
-        const current = readReviewQueue(userId);
-        // Remove only the acknowledged event, preserving grades added mid-sync.
-        if (!save(userId, current.filter(item => item.id !== event.id))) break;
-        flushed += 1;
-      } catch (error) {
-        console.warn("Review sync deferred:", error);
-        break;
+    let revoked=false;
+    let controller:AbortController|null=null;
+    // A flight belongs to its original account even if that account signs
+    // back in before a delayed response. Revoke on any observed change.
+    const {data:{subscription}}=supabase.auth.onAuthStateChange((kind,session)=>{
+      if(kind==="SIGNED_OUT"||kind==="PASSWORD_RECOVERY"||session?.user.id!==userId){
+        revoked=true;controller?.abort();
       }
-    }
+    });
+    const verifiedToken=async()=>{
+      if(revoked)throw Error("Review sync account changed");
+      const {data,error}=await timeout(supabase.auth.getSession(),6000);
+      if(revoked||error)throw Error("Review sync session unavailable");
+      return scopedReadToken(data.session,userId);
+    };
+    try {
+      for (const event of events) {
+        // Another tab can already acknowledge this exact immutable event.
+        if(!readReviewQueue(userId).some(item=>item.id===event.id))continue;
+        try {
+          const originalToken=await verifiedToken();
+          controller=new AbortController();
+          const signal=controller.signal;
+          // Capture the verified original owner's JWT; the global client may
+          // acquire a different JWT between queuing an RPC and sending it.
+          const client=createScopedReadClient(async()=>{
+            if(revoked||signal.aborted)throw Error("Review sync account changed");
+            return originalToken;
+          });
+          const {error}=await timeout(client.rpc("record_study_review_queued", {
+            p_card_id: event.cardId,
+            p_direction: event.direction,
+            p_passed: event.passed,
+            p_event_id: event.id,
+            p_reviewed_at: event.reviewedAt,
+          }).abortSignal(signal),6000);
+          if(error){
+            console.error("Review event remains queued:", error.message);
+            break;
+          }
+          // A successful but late response after account switch is not an
+          // ACK for this local flight. Keep the UUID for idempotent A retry.
+          await verifiedToken();
+          if(revoked||signal.aborted)break;
+          const current=readReviewQueue(userId);
+          if(!current.some(item=>item.id===event.id))continue;
+          // Cache actual confirmed immutable ID before removing its outbox item.
+          if(event.passed&&Number.isFinite(Date.parse(event.reviewedAt)))rememberStudyGoalIds(userId,studyGoalDay(Date.parse(event.reviewedAt)),[event.id]);
+          if(!save(userId,current.filter(item=>item.id!==event.id)))break;
+          flushed+=1;
+        }catch(error){
+          console.warn("Review sync deferred:",error instanceof Error?error.message:"Request failed");
+          break;
+        }finally{controller?.abort();controller=null;}
+      }
+    }finally{subscription.unsubscribe();}
     // Do not reconcile after EVERY graded card. Reconciliation takes a profile
     // row lock and can delay the ten-Pass award behind a queue of RPCs.
     // The goal-award path and manual Home sync explicitly reconcile after upload.
