@@ -1,4 +1,5 @@
 "use client";
+import {startRoutineRound,completeRoutineRound,type RoutineRound} from "@/lib/routineCountRound";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import { notifyFriendsQuizDone } from "@/lib/push";
@@ -169,6 +170,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const WORD_LIST_KEY = `flashkado-word-list-${userId}`;
 
+  const routineRound=useRef<RoutineRound|null>(null);
   const scoringRef = useRef(false);
   const loadingRef = useRef(false);
   const readingScoreRef = useRef<number>(0);
@@ -323,6 +325,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
         return;
       }
 
+      routineRound.current=startRoutineRound(userId);
       setQuizCards(merged);
       setPhase("quiz");
     } catch (e) {
@@ -411,6 +414,8 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
     scoringRef.current = true;
 
     const card = quizCards[currentIdx];
+    // Credit the submitted primary exercise once; an empty production prompt is skipped.
+    if (card && revealed && (!productionMode || writtenAnswer.trim())) completeRoutineRound(routineRound.current,userId,currentIdx,productionMode && translationDirection === "en-ja" ? "sentence_speak" : "sentence_read");
     const old = card.scores?.jp_to_en || { pass: 0, fail: 0, total: 0, percent: 0 };
     const newPass = passed ? old.pass + 1 : old.pass;
     const newFail = !passed ? old.fail + 1 : old.fail;

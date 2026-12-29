@@ -1,4 +1,5 @@
 "use client";
+import {startRoutineRound,completeRoutineRound,type RoutineRound} from "@/lib/routineCountRound";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import { notifyFriendsQuizDone } from "@/lib/push";
@@ -162,6 +163,7 @@ export default function ListeningQuiz({ userId, isAdmin = false, onClose }: List
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const WORD_LIST_KEY = `flashkado-word-list-${userId}`;
 
+  const routineRound=useRef<RoutineRound|null>(null);
   const loadingRef = useRef(false);
   const listeningScoreRef = useRef<number>(0);
   const listeningStatsRef = useRef<Record<string, { correct: number; total: number }>>({});
@@ -280,6 +282,7 @@ export default function ListeningQuiz({ userId, isAdmin = false, onClose }: List
       const { questions: qs } = await res.json();
       if (!Array.isArray(qs) || qs.length === 0) throw new Error("No questions generated");
 
+      routineRound.current=startRoutineRound(userId);
       setQuestions(qs);
       setPhase("quiz");
     } catch (e) {
@@ -369,6 +372,7 @@ export default function ListeningQuiz({ userId, isAdmin = false, onClose }: List
 
   const handleRate = (gotIt: boolean) => {
     const q = questions[currentIdx];
+    if(q && revealed) completeRoutineRound(routineRound.current,userId,currentIdx,"listening_quiz");
     stopTTS();
     const newResults = [...results, { q, gotIt }];
     setResults(newResults);

@@ -1,0 +1,18 @@
+import assert from "node:assert/strict";
+import {startRoutineRound,claimRoutineRound} from "../src/lib/routineCountRound.ts";
+import {countDay,countReceiptKey,COUNT_SOURCES} from "../src/lib/routineCountModel.ts";
+const a=startRoutineRound("a"),b=startRoutineRound("a");
+assert.ok(a&&b);assert.notEqual(a.id,b.id);
+assert.equal(claimRoutineRound(a,"b",0,"sentence_read"),null);
+const first=claimRoutineRound(a,"a",0,"sentence_speak","2026-12-29");
+assert.equal(first.unit_id,a.id+":0");assert.equal(first.study_date,"2026-12-29");
+assert.equal(claimRoutineRound(a,"a",0,"sentence_read","2026-12-30"),null);
+const next=claimRoutineRound(a,"a",1,"sentence_read","2026-12-30");
+assert.equal(next.study_date,"2026-12-30");assert.equal(COUNT_SOURCES[next.source],"reading");
+assert.notEqual(countReceiptKey(first),countReceiptKey(next));
+assert.notEqual(claimRoutineRound(b,"a",0,"sentence_speak").unit_id,first.unit_id);
+assert.equal(claimRoutineRound(a,"a",-1,"sentence_read"),null);
+assert.equal(claimRoutineRound(null,"a",2,"sentence_read"),null);
+assert.equal(countDay(Date.parse("2026-12-29T15:59:59Z")),"2026-12-29");
+assert.equal(countDay(Date.parse("2026-12-29T16:00:00Z")),"2026-12-30");
+console.log("stable round slot, direction, account, actual completion day and retry cases passed");

@@ -1,4 +1,5 @@
 "use client";
+import {startRoutineRound,completeRoutineRound,type RoutineRound} from "@/lib/routineCountRound";
 import { useState, useRef, useCallback, useEffect } from "react";
 import { supabase } from "@/lib/supabase";
 import { notifyFriendsQuizDone } from "@/lib/push";
@@ -75,6 +76,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
   const [writingSubmitted, setWritingSubmitted] = useState(false);
   const [score, setScore] = useState(0);
   const [wrong, setWrong] = useState<{ mistake: string; correct: string; reason: string }[]>([]);
+  const routineRound=useRef<RoutineRound|null>(null);
   const grammarScoreRef = useRef<number>(0);
   const [currentLevel, setCurrentLevel] = useState<JlptLevel>("N5");
   const [levelProgress, setLevelProgress] = useState<{ mastered: number; total: number }>({ mastered: 0, total: 0 });
@@ -366,6 +368,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
       refreshUsage();
       const data = await res.json();
       if (Array.isArray(data.questions) && data.questions.length > 0) {
+        routineRound.current=startRoutineRound(userId);
         setQuestions(data.questions.slice(0, PATTERNS_PER_ROUND));
         setIndex(0);
         setSelected(null);
@@ -600,7 +603,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
                       }
                       return (
                         <button key={choice}
-                          onClick={() => { if (!answered) { setSelected(choice); const ok = choice === q.answer; if (ok) setScore(s => s + 1); recordPatternResult(q.pattern_id, ok); } }}
+                          onClick={() => { if (!answered) { setSelected(choice); const ok = choice === q.answer; if (ok) setScore(s => s + 1); recordPatternResult(q.pattern_id, ok); completeRoutineRound(routineRound.current,userId,index,"grammar_quiz"); } }}
                           className={`px-4 py-4 rounded-2xl border-2 text-sm font-black transition-all ${style}`}>
                           <TappableText text={choice} keyPrefix={`ch-${choice}`} onWordTap={handleWordClick} />
                         </button>
@@ -644,7 +647,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
                       }
                       return (
                         <button key={choice} disabled={answered}
-                          onClick={() => { setSelected(choice); const ok = choice === q.answer; if (ok) setScore(s => s + 1); recordPatternResult(q.pattern_id, ok); }}
+                          onClick={() => { setSelected(choice); const ok = choice === q.answer; if (ok) setScore(s => s + 1); recordPatternResult(q.pattern_id, ok); completeRoutineRound(routineRound.current,userId,index,"grammar_quiz"); }}
                           className={`px-4 py-4 rounded-2xl border-2 text-sm font-bold transition-all ${style}`}>
                           {choice}
                         </button>
@@ -683,7 +686,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
                       className="w-full rounded-2xl border-2 border-slate-200 px-4 py-3 text-base font-bold text-slate-800 outline-none focus:border-amber-400 resize-none bg-white" />
                     <button disabled={!writingInput.trim()} onClick={() => {
                       const isExact = writingInput.trim() === stripFurigana(q.answer).trim();
-                      if (isExact) { recordPatternResult(q.pattern_id, true); }
+                      if (isExact) { recordPatternResult(q.pattern_id, true); completeRoutineRound(routineRound.current,userId,index,"grammar_quiz"); }
                       setWritingSubmitted(true);
                     }}
                       className="w-full py-4 bg-amber-500 text-white font-black text-[11px] uppercase tracking-widest rounded-2xl active:scale-95 transition-all disabled:opacity-40">
@@ -713,11 +716,11 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
                         <>
                           <p className="text-[10px] text-slate-400 font-black uppercase tracking-widest text-center">Did you get it right?</p>
                           <div className="flex gap-3">
-                            <button onClick={() => { recordPatternResult(q.pattern_id, true); advance(undefined, 1); }}
+                            <button onClick={() => { recordPatternResult(q.pattern_id, true); completeRoutineRound(routineRound.current,userId,index,"grammar_quiz"); advance(undefined, 1); }}
                               className="flex-1 py-4 bg-emerald-50 text-emerald-600 rounded-2xl font-black border-b-4 border-emerald-200 active:border-b-0 active:translate-y-1 transition-all uppercase text-[10px] tracking-widest">
                               ✓ Got it
                             </button>
-                            <button onClick={() => { recordPatternResult(q.pattern_id, false); advance({ mistake: writingInput, correct: q.answer, reason: q.english }); }}
+                            <button onClick={() => { recordPatternResult(q.pattern_id, false); completeRoutineRound(routineRound.current,userId,index,"grammar_quiz"); advance({ mistake: writingInput, correct: q.answer, reason: q.english }); }}
                               className="flex-1 py-4 bg-rose-50 text-rose-600 rounded-2xl font-black border-b-4 border-rose-200 active:border-b-0 active:translate-y-1 transition-all uppercase text-[10px] tracking-widest">
                               ✗ Missed
                             </button>
