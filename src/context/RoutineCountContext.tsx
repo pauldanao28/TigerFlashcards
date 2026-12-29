@@ -6,7 +6,7 @@ import {countIdb} from "@/lib/routineCountIdb";
 import {mutateOutbox,readReadAloudRoutineReceipts,removeTransferredReadAloudReceipts} from "@/lib/readAloudSyncOutbox";
 import {transferReadAloudRoutineReceipts} from "@/lib/readAloudRoutineBridge";
 import {createCountLane,type Snapshot,type TargetRow} from "@/lib/routineCountTransport";
-import {bindCountAccount,COUNT_SOURCE_UPDATED,COUNT_SOURCE_ERROR} from "@/lib/routineCountClient";
+import {bindCountAccount,COUNT_SOURCE_UPDATED,COUNT_SOURCE_ERROR,drainRoutineCompletionRecovery} from "@/lib/routineCountClient";
 import {readReviewQueue,type QueuedReview} from "@/lib/offlineReviewQueue";
 import {createWeakRescueOutbox} from "@/lib/weakRescueOutbox";
 import type {RescueRound} from "@/lib/weakRescueProgress";
@@ -20,6 +20,8 @@ const Context=createContext<Store>({...first(null),saveTargets:async()=>false,re
 export const useRoutineCount=()=>useContext(Context);
 type Local={receipts:Map<string,CountReceipt>;reviews:Map<string,QueuedReview>;rescue:Map<string,RescueRound>};
 function local():Local{return {receipts:new Map(),reviews:new Map(),rescue:new Map()}}
+type IdentitySet={receipts:Set<string>;reviews:Set<string>;rescue:Set<string>};
+function identities():IdentitySet{return {receipts:new Set(),reviews:new Set(),rescue:new Set()};}
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function targetsCache(account:string){return "flashkado-count-targets-v1:"+encodeURIComponent(account);}
 function cachedTargets(account:string):Counts{try{return normalizeTargets(JSON.parse(localStorage.getItem(targetsCache(account))??"null"))}catch{return COUNT_TARGETS}}
@@ -33,39 +35,53 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
   const uid=account;
   let alive=true,day=countDay(),status:State["status"]="loading",message:string|undefined,targets=cachedTargets(account),baseline:Snapshot|null=null,targetRevision:TargetRow|null=null,seen=local();
   let snapshotFresh=false,flight=false,rerun=false,next:ReturnType<typeof setTimeout>|null=null,lastAttempt=0,retries=0;
+  let confirmed=identities(),queried=identities(),reconcileRetries=0;
+  let recoveryMore=false,recoveryError:string|undefined;
   const store=countIdb(account),lane=createCountLane(account,()=>alive);
   const current=()=>alive&&lane.current();
-  let bridgeFlight:Promise<number>|null=null,bridgeError:string|undefined;
+  let bridgeFlight:Promise<number>|null=null,bridgeError:string|undefined,bridgeMore=false;
   function transferBridge(){
    if(bridgeFlight)return bridgeFlight;
    const task=transferReadAloudRoutineReceipts({read:()=>readReadAloudRoutineReceipts(uid),record:r=>store.record(r),remove:async rows=>{await mutateOutbox(uid,x=>current()?removeTransferredReadAloudReceipts(x,rows):x)},isCurrent:current});
    bridgeFlight=task;void task.then(()=>{if(bridgeFlight===task)bridgeFlight=null},()=>{if(bridgeFlight===task)bridgeFlight=null});return task;
   }
+  const hasUnqueried=()=>[...seen.receipts.keys()].some(k=>!queried.receipts.has(k))||[...seen.reviews.keys()].some(k=>!queried.reviews.has(k))||[...seen.rescue.keys()].some(k=>!queried.rescue.has(k));
+  const hasSeen=()=>seen.receipts.size+seen.reviews.size+seen.rescue.size>0;
+  const localError=()=>recoveryError??bridgeError;
+  function resetDay(){day=countDay();baseline=null;seen=local();confirmed=identities();queried=identities();reconcileRetries=0;snapshotFresh=false;status="loading";message=undefined;}
+  function rearmReconciliation(){reconcileRetries=0;if(!hasUnqueried())queried=identities();}
   function overlay(){
    if(!current()||day!==countDay())return;
-   const counts={...(baseline?.counts??empty())},pending=empty(),known=new Set((baseline?.receipts??[]).map(countReceiptKey)),knownReviews=new Set(baseline?.reviews??[]),knownRescue=new Set(baseline?.rescue??[]);
+   const counts={...(baseline?.counts??empty())},pending=empty(),known=confirmed.receipts,knownReviews=confirmed.reviews,knownRescue=confirmed.rescue;
    for(const [key,r] of seen.receipts)if(r.study_date===day&&!known.has(key))pending[COUNT_SOURCES[r.source]]++;
    for(const [key,r] of seen.reviews)if(!knownReviews.has(key)&&Number.isFinite(Date.parse(r.reviewedAt))&&countDay(Date.parse(r.reviewedAt))===day)pending.vocabulary++;
    for(const [key,r] of seen.rescue)if(!knownRescue.has(key)&&r.study_date===day)pending.vocabulary+=new Set(r.completed_card_ids).size;
    setState({account,day,counts,pending,targets,status,message});
   }
-  async function collect(){
+  async function collect(allowRecovery=false){
    const d=day;
+   if(allowRecovery){
+    // A source may have advanced after a transient IDB failure. Transfer its
+    // immutable local recovery envelope before the next normal batch. A full
+    // destination must still flush its existing pending rows first.
+    try{const result=await drainRoutineCompletionRecovery(uid,current);recoveryMore=result.more;recoveryError=undefined;}catch(e){recoveryMore=false;recoveryError=e instanceof Error?e.message:"Activity recovery unavailable";}
+   }
+   if(!current()||d!==day)return;
    // A full destination still needs its existing pending rows flushed. Do not
    // let bridge backpressure prevent the normal outbox from making progress.
-   try{await transferBridge();bridgeError=undefined}catch(e){bridgeError=e instanceof Error?e.message:"Read Aloud activity transfer unavailable";}
+   try{bridgeMore=(await transferBridge())===50;bridgeError=undefined}catch(e){bridgeMore=false;bridgeError=e instanceof Error?e.message:"Read Aloud activity transfer unavailable";}
    if(!current()||d!==day)return;
    const rows=await store.day(d);if(!current()||d!==day)return;
-   for(const row of rows)if(row.pending)seen.receipts.set(countReceiptKey(row.receipt),row.receipt);
-   for(const r of readReviewQueue(uid))if(uuid.test(r.id)&&Number.isFinite(Date.parse(r.reviewedAt))&&countDay(Date.parse(r.reviewedAt))===d)seen.reviews.set(r.id,r);
-   for(const r of createWeakRescueOutbox(localStorage,uid).list())if(uuid.test(r.round_id)&&r.study_date===d)seen.rescue.set(r.round_id,r);
+   for(const row of rows){const key=countReceiptKey(row.receipt);if(row.pending&&!confirmed.receipts.has(key))seen.receipts.set(key,row.receipt);}
+   for(const r of readReviewQueue(uid))if(!confirmed.reviews.has(r.id)&&uuid.test(r.id)&&Number.isFinite(Date.parse(r.reviewedAt))&&countDay(Date.parse(r.reviewedAt))===d)seen.reviews.set(r.id,r);
+   for(const r of createWeakRescueOutbox(localStorage,uid).list())if(!confirmed.rescue.has(r.round_id)&&uuid.test(r.round_id)&&r.study_date===d)seen.rescue.set(r.round_id,r);
   }
   async function run(){
    if(!current()||flight)return;flight=true;lastAttempt=Date.now();
    try{
-    if(day!==countDay()){day=countDay();baseline=null;seen=local();snapshotFresh=false;status="loading";message=undefined}
-    await collect();if(!current())return;
-    if(!navigator.onLine){status=bridgeError?"error":"offline";message=bridgeError??"Activity saved locally. Sync when online.";overlay();return}
+    if(day!==countDay())resetDay();
+    await collect(true);if(!current())return;
+    if(!navigator.onLine){status=localError()?"error":"offline";message=localError()??"Activity saved locally. Sync when online.";overlay();return}
     const startedDay=day,rows=await store.pending(50);
     if(rows.length){
       const canonical=await lane.append(rows);if(!current())return;
@@ -77,22 +93,35 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
        if(await store.acknowledge(row,saved,current)&&saved.study_date!==row.study_date)seen.receipts.delete(countReceiptKey(row));
       }
     }
-    await collect();if(!current()||startedDay!==day)return;
+    await collect(true);if(!current()||startedDay!==day)return;
     // The same pending IDs are reconciled in one server snapshot. A new event
     // happening during this fetch stays in seen and is counted locally once.
-    const rs=[...seen.receipts.values()].slice(0,100),rv=[...seen.reviews.keys()].slice(0,100),wr=[...seen.rescue.keys()].slice(0,100);
+    const rs=[...seen.receipts.entries()].filter(([key])=>!queried.receipts.has(key)).slice(0,100).map(([,r])=>r);
+    const rv=[...seen.reviews.keys()].filter(k=>!queried.reviews.has(k)).slice(0,100),wr=[...seen.rescue.keys()].filter(k=>!queried.rescue.has(k)).slice(0,100);
     const snap=await lane.snapshot(startedDay,rs,rv,wr);if(!current()||startedDay!==day||day!==countDay())return;
     baseline=snap;snapshotFresh=true;targetRevision=snap.targets;targets=snap.targets?normalizeTargets(snap.targets):COUNT_TARGETS;
     try{localStorage.setItem(targetsCache(uid),JSON.stringify(targets))}catch{}
     // Remove IDs which server already includes. Existing review and rescue
     // queues remain their source of truth and are never written by this provider.
-    for(const r of snap.receipts)seen.receipts.delete(countReceiptKey(r));for(const id of snap.reviews)seen.reviews.delete(id);for(const id of snap.rescue)seen.rescue.delete(id);
+    // Mark exactly the queried segment, then remove only identities actually
+    // confirmed by this response. Keep confirmed IDs for this day so a stale
+    // foreign-tab queue cannot reintroduce the first 100 on every read.
+    for(const r of rs)queried.receipts.add(countReceiptKey(r));for(const id of rv)queried.reviews.add(id);for(const id of wr)queried.rescue.add(id);
+    const askedReceipts=new Set(rs.map(countReceiptKey)),askedReviews=new Set(rv),askedRescue=new Set(wr);
+    for(const r of snap.receipts){const key=countReceiptKey(r);if(askedReceipts.has(key)){confirmed.receipts.add(key);seen.receipts.delete(key);}}
+    for(const id of snap.reviews)if(askedReviews.has(id)){confirmed.reviews.add(id);seen.reviews.delete(id);}
+    for(const id of snap.rescue)if(askedRescue.has(id)){confirmed.rescue.add(id);seen.rescue.delete(id);}
     const pending=await store.pending(1);if(!current())return;
-    status=bridgeError?"error":pending.length||seen.reviews.size||seen.rescue.size||seen.receipts.size?"pending":"synced";
-    message=bridgeError??(status==="pending"?"Some activity is waiting to sync.":undefined);overlay();
-    if(pending.length){retries=0;schedule(60000);}
-    else if(bridgeError){if(retries<3)schedule(Math.min(300000,60000*2**retries++));}
-    else retries=0;
+    status=localError()?"error":pending.length||recoveryMore||bridgeMore||hasSeen()?"pending":"synced";
+    message=localError()??(status==="pending"?"Some activity is waiting to sync.":undefined);overlay();
+    // One bounded segment per flight. New unqueried IDs always get a chance;
+    // genuinely unconfirmed IDs retry at most three complete sweeps then
+    // wait for a new source event, reconnect, focus, or explicit Retry sync.
+    if(pending.length||recoveryMore||bridgeMore||hasUnqueried()){retries=0;schedule(60000);}
+    else if(localError()){if(retries<3)schedule(Math.min(300000,60000*2**retries++));}
+    else if(hasSeen()&&reconcileRetries<3){retries=0;queried=identities();schedule(Math.min(300000,60000*2**reconcileRetries++));}
+    else {retries=0;if(!hasSeen()){reconcileRetries=0;queried=identities();}}
+
    }catch(e){if(current()){status="error";message=e instanceof Error?e.message:"Count sync unavailable";overlay();if(navigator.onLine&&retries<3)schedule(Math.min(300000,60000*2**retries++));}}
    finally{flight=false;if(rerun&&current()){rerun=false;schedule(60000);}}
   }
@@ -104,14 +133,14 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
   function changed(event:Event){
    const d=(event as CustomEvent).detail;
    if(d?.account!==account&&d?.userId!==account)return;
-   if(day!==countDay()){day=countDay();baseline=null;seen=local();snapshotFresh=false;}
-   retries=0;if(flight)rerun=true;
-   void collect().then(()=>{if(current()){status=bridgeError?"error":navigator.onLine?"pending":"offline";message=bridgeError;overlay();schedule();}}).catch(e=>{if(current()){status="error";message=e instanceof Error?e.message:"Count storage unavailable";overlay()}});
+   if(day!==countDay())resetDay();
+   retries=0;rearmReconciliation();if(flight)rerun=true;
+   void collect().then(()=>{if(current()){status=localError()?"error":navigator.onLine?"pending":"offline";message=localError();overlay();schedule();}}).catch(e=>{if(current()){status="error";message=e instanceof Error?e.message:"Count storage unavailable";overlay();schedule()}});
   }
-  function failed(event:Event){const d=(event as CustomEvent).detail;if(d?.account===account&&current()){status="error";message=d.message;overlay()}}
+  function failed(event:Event){const d=(event as CustomEvent).detail;if(d?.account===account&&current()){status="error";message=d.message;overlay();schedule()}}
   function wake(){
    if(!current())return;
-   retries=0;if(day!==countDay()){day=countDay();baseline=null;seen=local();snapshotFresh=false;status="loading";overlay();schedule(0)}
+   retries=0;rearmReconciliation();if(day!==countDay()){resetDay();overlay();schedule(0)}
    else if(!snapshotFresh||status==="pending"||status==="offline"||status==="error"||Date.now()-lastAttempt>=180000)schedule(0);
   }
   // Only an intentional target save writes settings; no writes on mount,
@@ -125,7 +154,7 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
    }catch(e){if(current()){status="error";message=e instanceof Error?e.message:"Goal save failed";overlay();}return false}
    finally{flight=false;if(rerun&&current()){rerun=false;schedule(60000);}}
   }
-  engine.current={account,save,refresh:()=>schedule(0)};
+  engine.current={account,save,refresh:()=>{retries=0;rearmReconciliation();schedule(0)}};
   setState({...first(account),targets});void run();
   window.addEventListener(COUNT_SOURCE_UPDATED,changed);window.addEventListener(WEAK_RESCUE_UPDATED,changed);
   window.addEventListener(COUNT_SOURCE_ERROR,failed);window.addEventListener("online",wake);document.addEventListener("visibilitychange",wake);
