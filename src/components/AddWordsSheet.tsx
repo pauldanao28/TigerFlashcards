@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { Plus, Loader2, X } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import {signalPendingWordsMutation} from "@/lib/activityReads";
 import { translations } from "@/lib/languages";
 import { useAddWords } from "@/hooks/useAddWords";
 import CustomSelect from "@/components/CustomSelect";
@@ -128,7 +129,7 @@ export default function AddWordsSheet({
     if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
     syncTimerRef.current = setTimeout(() => {
       supabase.from("profiles").update({ pending_words: newList }).eq("id", userId)
-        .then(({ error: e }) => { if (e) console.error("[DB word-list sync]", e.code, e.message); });
+        .then(({ error: e }) => { if (e) console.error("[DB word-list sync]", e.code, e.message); else signalPendingWordsMutation(userId); });
     }, 1000);
   };
 
@@ -139,7 +140,7 @@ export default function AddWordsSheet({
     localStorage.setItem(`flashkado-word-list-${userId}`, JSON.stringify(newList));
     if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
     supabase.from("profiles").update({ pending_words: newList }).eq("id", userId)
-      .then(({ error: e }) => { if (e) console.error("[DB word-list flush]", e.code, e.message); });
+      .then(({ error: e }) => { if (e) console.error("[DB word-list flush]", e.code, e.message); else signalPendingWordsMutation(userId); });
   };
 
   const closeAndFlush = () => {

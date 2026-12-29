@@ -1,6 +1,7 @@
 "use client";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase";
+import {signalPendingWordsMutation} from "@/lib/activityReads";
 import { notifyFriendsQuizDone } from "@/lib/push";
 import { motion, AnimatePresence } from "framer-motion";
 import { X, Loader2, List, ChevronLeft } from "lucide-react";
@@ -208,7 +209,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
     if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
     syncTimerRef.current = setTimeout(() => {
       supabase.from("profiles").update({ pending_words: newList }).eq("id", userId)
-        .then(({ error: e }) => { if (e) console.error("[DB word-list sync]", e.code, e.message); });
+        .then(({ error: e }) => { if (e) console.error("[DB word-list sync]", e.code, e.message); else signalPendingWordsMutation(userId); });
     }, 1000);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId]);
@@ -220,7 +221,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
     localStorage.setItem(WORD_LIST_KEY, JSON.stringify(newList));
     if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
     supabase.from("profiles").update({ pending_words: newList }).eq("id", userId)
-      .then(({ error: e }) => { if (e) console.error("[DB word-list flush]", e.code, e.message); });
+      .then(({ error: e }) => { if (e) console.error("[DB word-list flush]", e.code, e.message); else signalPendingWordsMutation(userId); });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId, wordList]);
 
@@ -396,7 +397,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
       setWordList(remaining);
       localStorage.setItem(WORD_LIST_KEY, JSON.stringify(remaining));
-      supabase.from("profiles").update({ pending_words: remaining }).eq("id", userId);
+      supabase.from("profiles").update({ pending_words: remaining }).eq("id", userId).then(({error})=>{if(!error)signalPendingWordsMutation(userId);});
       setShowList(false);
       if (allProcessed.length > 0) {
         setAddedSummary(Array.from(new Map(allProcessed.map(c => [c.japanese, c])).values()));

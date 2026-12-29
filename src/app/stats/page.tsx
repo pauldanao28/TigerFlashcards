@@ -9,6 +9,8 @@ import { supabase, createScopedReadClient } from "@/lib/supabase";
 import { settleBeforeAbort } from "@/lib/cardsCriticalRead";
 import { createCardsRequestGate, appendUniqueCards } from "@/lib/cardsRequests";
 import { signalStudyDeckMutation } from "@/lib/studyReadGate";
+import {checkBadgesCached,invalidateBadges,readDailyStruggleDetails,readDailyExplainedLines,WEAK_WORDS_UPDATED,EXPLAINED_LINES_UPDATED} from "@/lib/activityReads";
+import {sgActivityDay,createMutationCoalescer} from "@/lib/activityReadCache";
 import { useAuth } from "@/context/AuthContext";
 import { normalizeDisplayName } from "@/lib/profileName";
 import { readDeckHeader, saveDeckHeader, clearDeckHeader } from "@/lib/deckHeader";
@@ -102,6 +104,7 @@ export default function StatsPage() {
 
 function StatsContent() {
   const { user, profileName, rememberProfileName, getReadAccessToken } = useAuth();
+  const secondaryAccountRef=useRef(user?.id);secondaryAccountRef.current=user?.id;
   const cardsRead = useMemo(() => createScopedReadClient(() => getReadAccessToken(user?.id ?? "")), [user?.id, getReadAccessToken]);
   const displayProfileName = profileName || normalizeDisplayName(user?.user_metadata?.full_name) ||
     normalizeDisplayName(user?.user_metadata?.name) || "Learner";
@@ -280,9 +283,7 @@ function StatsContent() {
   // own checks cover the toast/display side now.
   useEffect(() => {
     if (!user || !active || !secondaryReady) return;
-    supabase.rpc("check_and_award_badges").then(({ error }) => {
-      if (error) console.error("Error checking badges:", error.message);
-    });
+    void checkBadgesCached(user.id).catch(error=>console.error("Error checking badges:",error));
   }, [user?.id, active, secondaryReady]);
 
   // Grammar summary for the compact card — same mastery bar (>=3 attempts, >=80%)
@@ -438,11 +439,16 @@ function StatsContent() {
       fetchDailyExplainedLines();
     };
     const onVisible = () => { if (document.visibilityState === "visible") refetch(); };
+    const weakBurst=createMutationCoalescer(()=>void fetchDailyStruggles());
+    const weak=(event:Event)=>{if((event as CustomEvent<{userId:string}>).detail?.userId===user.id)weakBurst.schedule();};
+    const explained=(event:Event)=>{if((event as CustomEvent<{userId:string}>).detail?.userId===user.id)void fetchDailyExplainedLines();};
     document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener("focus", refetch);
+    window.addEventListener("focus", refetch);window.addEventListener("online",refetch);
+    window.addEventListener(WEAK_WORDS_UPDATED,weak);window.addEventListener(EXPLAINED_LINES_UPDATED,explained);
     return () => {
-      document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener("focus", refetch);
+      weakBurst.cancel();document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", refetch);window.removeEventListener("online",refetch);
+      window.removeEventListener(WEAK_WORDS_UPDATED,weak);window.removeEventListener(EXPLAINED_LINES_UPDATED,explained);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id, active, secondaryReady]);
@@ -493,57 +499,19 @@ function StatsContent() {
     return fallback.data?.[0] ?? null;
   };
 
-  // "Struggling Today" — cards graded Fail at least DAILY_STRUGGLE_THRESHOLD times today
-  // (daily_struggles, written by StudyView's handleScore on every Fail grade), not the
-  // all-time accuracy-based metric. A single slip doesn't count; a repeated one does.
-  // Two plain queries + a client-side join, rather than an embedded
-  // daily_struggles → master_cards select — sidesteps any PostgREST schema-cache lag
-  // on the foreign key relationship (e.g. right after running the migration by hand).
-  const fetchDailyStruggles = async () => {
-    if (!user) return;
-    const sgToday = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-    const { data: struggles, error } = await supabase
-      .from("daily_struggles")
-      .select("card_id, fail_count, reflex_fail_count")
-      .eq("user_id", user.id)
-      .eq("struggle_date", sgToday)
-      .gte("fail_count", DAILY_STRUGGLE_THRESHOLD)
-      .is("cleared_at", null)
-      .order("fail_count", { ascending: false });
-    if (error) { console.error("Error fetching daily struggles:", error); return; }
-    if (!struggles || struggles.length === 0) { setDailyStruggles([]); return; }
-
-    const { data: cardRows, error: cardErr } = await supabase
-      .from("master_cards")
-      .select("id, japanese, reading, english, jlpt_level, partOfSpeech")
-      .in("id", struggles.map((s) => s.card_id));
-    if (cardErr) { console.error("Error fetching struggling cards:", cardErr); return; }
-
-    const cardById = new Map((cardRows ?? []).map((c) => [c.id, c]));
-    setDailyStruggles(
-      struggles
-        .map((s) => {
-          const card = cardById.get(s.card_id);
-          return card ? { card_id: s.card_id, fail_count: s.fail_count, reflex_fail_count: s.reflex_fail_count ?? 0, japanese: card.japanese, reading: card.reading, english: card.english, jlpt_level: card.jlpt_level, partOfSpeech: card.partOfSpeech } : null;
-        })
-        .filter((row): row is NonNullable<typeof row> => !!row),
-    );
+  // Cards detail lists share the account/day read lane with Study. Keep
+  // the existing threshold, cleared exclusion, ordering and full card join.
+  const fetchDailyStruggles=async()=>{
+    if(!user?.id||!active||!navigator.onLine||document.visibilityState!=="visible")return;
+    const id=user.id,day=sgActivityDay();
+    try{const rows=await readDailyStruggleDetails(id,day);if(secondaryAccountRef.current===id&&day===sgActivityDay())setDailyStruggles(rows);}
+    catch(error){console.warn("Daily struggles unavailable:",error);}
   };
-
-  // "Explained Today" — Reader sentences / Watch caption lines tapped "Explain" today
-  // (daily_explained_lines, written by useLineExplain on a successful explain fetch).
-  const fetchDailyExplainedLines = async () => {
-    if (!user) return;
-    const sgToday = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-    const { data, error } = await supabase
-      .from("daily_explained_lines")
-      .select("source, line_text, source_title, explain_count")
-      .eq("user_id", user.id)
-      .eq("explain_date", sgToday)
-      .order("first_explained_at", { ascending: true });
-    if (error) { console.error("Error fetching daily explained lines:", error); return; }
-    if (!data) return;
-    setDailyExplainedLines(data);
+  const fetchDailyExplainedLines=async()=>{
+    if(!user?.id||!active||!navigator.onLine||document.visibilityState!=="visible")return;
+    const id=user.id,day=sgActivityDay();
+    try{const rows=await readDailyExplainedLines(id,day);if(secondaryAccountRef.current===id&&day===sgActivityDay())setDailyExplainedLines(rows);}
+    catch(error){console.warn("Daily explained lines unavailable:",error);}
   };
 
   const copyDailyExplainedLinesForGemini = async () => {
@@ -717,7 +685,7 @@ function StatsContent() {
 
   const refreshAfterDeckMutation = () => {
     if (user) {
-      signalStudyDeckMutation(user.id);
+      signalStudyDeckMutation(user.id);invalidateBadges(user.id);
       if (_statsCardsCache?.userId === user.id) _statsCardsCache = null;
       try { localStorage.removeItem(cardsCacheKey(user.id)); } catch {}
     }
@@ -809,7 +777,7 @@ function StatsContent() {
       .update({ is_priority: turningOn, prioritized_at })
       .eq("user_id", user.id).eq("card_id", card.id);
 
-    signalStudyDeckMutation(user.id);
+    signalStudyDeckMutation(user.id);invalidateBadges(user.id);
     setCards((prev) => prev.map((c) => {
       if (c.id === card.id) return { ...c, is_priority: turningOn, prioritized_at };
       if (demotedId && c.id === demotedId) return { ...c, is_priority: false, prioritized_at: null };
@@ -2741,7 +2709,7 @@ function StatsContent() {
                   _statsCardsCache = null;
                   try { localStorage.removeItem(cardsCacheKey(user.id)); } catch {}
                 }
-                signalStudyDeckMutation(user.id);
+                signalStudyDeckMutation(user.id);invalidateBadges(user.id);
                 try { localStorage.removeItem(`flashkado_study_cards_v3_${user.id}`); } catch {}
               }
             }} />

@@ -1,5 +1,5 @@
 "use client";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useState, useRef } from "react";
 import Link from "next/link";
 import { AnimatePresence } from "framer-motion";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -10,6 +10,8 @@ import { useAuth } from "@/context/AuthContext";
 import { useFriendsContext } from "@/context/FriendsContext";
 import { useIsMiniViewport } from "@/lib/useMiniViewport";
 import { supabase } from "@/lib/supabase";
+import {readPendingCount,readWeakCount,WEAK_WORDS_UPDATED,PENDING_WORDS_UPDATED} from "@/lib/activityReads";
+import {createMutationCoalescer,sgActivityDay} from "@/lib/activityReadCache";
 import Logo from "@/components/Logo";
 import AddWordsSheet from "@/components/AddWordsSheet";
 import { SocialDock } from "@/components/SocialDock";
@@ -78,6 +80,7 @@ function BottomNavInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const autoMiniViewport = useIsMiniViewport();
+  const navVisible=SHOW_ON.has(path)&&searchParams.get("mini")!=="1"&&!(path==="/study"&&autoMiniViewport);
   const { isBusy } = useUploadGuard();
   const { showConfirm } = useAppAlert();
   const { user, loading, profileName } = useAuth();
@@ -91,8 +94,13 @@ function BottomNavInner() {
   const [avatar, setAvatar] = useState<string | null>(null);
   const [referralCode, setReferralCode] = useState<string | null>(null);
   const [streak, setStreak] = useState(0);
-  const [weakWordsCount, setWeakWordsCount] = useState<number | null>(null);
-  const [pendingWordsCount, setPendingWordsCount] = useState<number | null>(null);
+  const [weakBadge,setWeakBadge]=useState<{userId:string;day:string;count:number}|null>(null);
+  const [pendingBadge,setPendingBadge]=useState<{userId:string;count:number}|null>(null);
+  const accountRef=useRef(user?.id);accountRef.current=user?.id;
+  const weakWordsCount=weakBadge&&weakBadge.userId===user?.id&&weakBadge.day===sgActivityDay()?weakBadge.count:null;
+  const pendingWordsCount=pendingBadge&&pendingBadge.userId===user?.id?pendingBadge.count:null;
+  const pendingLocalVersion=useRef(0);
+  const setPendingWordsCount=(count:number)=>{if(user?.id&&accountRef.current===user.id){pendingLocalVersion.current++;setPendingBadge({userId:user.id,count});}};
   // Preload the three primary routes while the user is on any one of them.
   // Next.js normally prefetches links only when they are visible; proactively
   // warming these routes reduces the delay when switching between tabs.
@@ -115,61 +123,38 @@ function BottomNavInner() {
     return () => { cancelled = true; };
   }, [user?.id, loading, defaultDeckId]);
 
-  // The middle Quick Action badge must be available before the sheet opens.
-  // Query only the small pending queue and the existing weak-word count, not
-  // the full deck. Refresh on navigation/resume and after struggle updates.
-  useEffect(() => {
-    if (!user?.id || loading) return;
-    let cancelled = false;
-    const fetchCounts = async () => {
-      const todaySg = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-      const [pending, weak] = await Promise.all([
-        supabase.from("profiles").select("pending_words").eq("id", user.id).maybeSingle(),
-        supabase.rpc("count_weak_words", { p_today: todaySg }),
-      ]);
-      if (cancelled) return;
-      if (!pending.error && pending.data) setPendingWordsCount((pending.data.pending_words || []).length);
-      if (!weak.error && typeof weak.data === "number") setWeakWordsCount(weak.data);
-    };
-    void fetchCounts();
-    const onFocus = () => { void fetchCounts(); };
-    const onVisible = () => { if (document.visibilityState === "visible") void fetchCounts(); };
-    window.addEventListener("focus", onFocus);
-    window.addEventListener("flashkado:weak-words-updated", onFocus);
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("focus", onFocus);
-      window.removeEventListener("flashkado:weak-words-updated", onFocus);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [user?.id, loading, path]);
+  // Pending queue and weak count are separate: a miss never scans pending
+  // words. Focus/visibility/route/open share the same account-keyed read.
+  useEffect(()=>{
+    if(!user?.id||loading||!navVisible)return;
+    const id=user.id;let cancelled=false;
+    const live=()=>!cancelled&&accountRef.current===id;
+    const shown=()=>live()&&document.visibilityState==="visible"&&navigator.onLine;
+    const pending=()=>{if(!shown())return;const version=pendingLocalVersion.current;void readPendingCount(id).then(count=>{if(live()&&version===pendingLocalVersion.current)setPendingBadge({userId:id,count});}).catch(()=>{});};
+    const weak=()=>{if(!shown())return;const day=sgActivityDay();void readWeakCount(id,day).then(count=>{if(live()&&day===sgActivityDay())setWeakBadge({userId:id,day,count});}).catch(()=>{});};
+    const weakBurst=createMutationCoalescer(weak);
+    const refresh=()=>{pending();weak();};
+    const onWeak=(event:Event)=>{const detail=(event as CustomEvent<{userId:string;day:string}>).detail;if(!detail||detail.userId===id&&detail.day===sgActivityDay())weakBurst.schedule();};
+    const onPending=(event:Event)=>{if((event as CustomEvent<{userId:string}>).detail?.userId===id)pending();};
+    refresh();
+    window.addEventListener("focus",refresh);window.addEventListener("online",refresh);
+    window.addEventListener(WEAK_WORDS_UPDATED,onWeak);window.addEventListener(PENDING_WORDS_UPDATED,onPending);
+    document.addEventListener("visibilitychange",refresh);
+    return()=>{cancelled=true;weakBurst.cancel();window.removeEventListener("focus",refresh);window.removeEventListener("online",refresh);window.removeEventListener(WEAK_WORDS_UPDATED,onWeak);window.removeEventListener(PENDING_WORDS_UPDATED,onPending);document.removeEventListener("visibilitychange",refresh);};
+  },[user?.id,loading,path,showQuickActions,navVisible]);
 
-  // Load the remaining user details only when Quick Actions opens.
-  // The lightweight pending/weak counters above populate the central badge.
-  useEffect(() => {
-    if (!showQuickActions || !user) return;
-    (async () => {
-      const todaySg = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-      const [{ data: profile }, { data: weakCount }] = await Promise.all([
-        supabase
-          .from("profiles")
-          .select("is_admin, blocked_words, avatar_url, referral_code, streak_count, pending_words")
-          .eq("id", user.id)
-          .single(),
-        supabase.rpc("count_weak_words", { p_today: todaySg }),
-      ]);
-      if (profile) {
-        setIsAdmin(!!profile.is_admin);
-        setBlocklist(profile.blocked_words || []);
-        setAvatar(profile.avatar_url);
-        setReferralCode(profile.referral_code);
-        setStreak(profile.streak_count || 0);
-        setPendingWordsCount((profile.pending_words || []).length);
-      }
-      if (typeof weakCount === "number") setWeakWordsCount(weakCount);
+  // Additional profile fields are only needed when the sheet opens. Counts
+  // above already share an in-flight/fresh result; do not repeat either query.
+  useEffect(()=>{
+    if(!showQuickActions||!user?.id)return;
+    const id=user.id;let cancelled=false;
+    void(async()=>{
+      const {data:profile}=await supabase.from("profiles").select("is_admin, blocked_words, avatar_url, referral_code, streak_count").eq("id",id).single();
+      if(cancelled||accountRef.current!==id||!profile)return;
+      setIsAdmin(!!profile.is_admin);setBlocklist(profile.blocked_words||[]);setAvatar(profile.avatar_url);setReferralCode(profile.referral_code);setStreak(profile.streak_count||0);
     })();
-  }, [showQuickActions, user]);
+    return()=>{cancelled=true;};
+  },[showQuickActions,user?.id]);
 
   if (!SHOW_ON.has(path)) return null;
   // Hidden in the mini popup player, and on Study specifically once a desktop

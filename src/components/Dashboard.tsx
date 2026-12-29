@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { motion, AnimatePresence, useAnimationControls } from "framer-motion";
 import { useAuth } from "@/context/AuthContext";
 import { supabase } from "@/lib/supabase";
+import {reconcileStreakCached,checkBadgesCached,takeAwardedBadges,invalidateStreak,invalidateBadges} from "@/lib/activityReads";
 import { flushReviewQueue } from "@/lib/offlineReviewQueue";
 import Link from "next/link";
 import { jlptLevel, JLPT_VOCAB_INCREMENT } from "@/lib/scoring";
@@ -323,6 +324,7 @@ function OverallBanner({ level, score }: { level: string; score: number }) {
 
 export default function Dashboard() {
   const { user, profileName, rememberProfileName } = useAuth();
+  const dashboardAccountRef=useRef(user?.id);dashboardAccountRef.current=user?.id;
   const active = usePathname() === "/";
   const [data, setData] = useState<ProfileScores | null>(
     () => readDashboardCache(user?.id ?? "")
@@ -434,12 +436,12 @@ export default function Dashboard() {
       // dashboard fetch, not in a sequential second round-trip.
       const [dashboardResult, streakResult] = await Promise.all([
         supabase.rpc("get_dashboard_data", { p_today: today }).abortSignal(controller.signal),
-        supabase.rpc("reconcile_study_streak").abortSignal(controller.signal),
+        reconcileStreakCached(user.id).then(data=>({data,error:null as Error|null})).catch(error=>({data:null,error:error instanceof Error?error:new Error("Streak unavailable")})),
       ]);
       const { data: raw, error } = dashboardResult;
       if (streakResult.error) console.warn("Dashboard streak reconciliation unavailable:", streakResult.error.message);
       clearTimeout(timeout);
-      if (cancelled || controller.signal.aborted) return;
+      if (cancelled || controller.signal.aborted || dashboardAccountRef.current!==user.id) return;
       if (error || !raw) { console.error("[dashboard load]", error?.code, error?.message); setLoadFailed(true); return; }
 
       setDoneTodayQuizzes({
@@ -489,11 +491,10 @@ export default function Dashboard() {
       // Catches badges that don't require hitting today's goal at all (mastery, JLPT
       // level, friends) — StudyView's own check (after updateStreak) only fires on a
       // goal-met moment, so this is what covers everything else.
-      const { data: newBadges, error: badgeErr } = await supabase.rpc("check_and_award_badges");
-      if (cancelled) return;
-      if (badgeErr) console.error("Error checking badges:", badgeErr.message);
-      else {
-        const keys = (newBadges ?? []).map((b: { badge_key: string }) => b.badge_key);
+      try {
+        await checkBadgesCached(user.id);
+        if(cancelled||controller.signal.aborted||dashboardAccountRef.current!==user.id)return;
+        const keys=takeAwardedBadges(user.id);
         if (keys.length > 0) setBadgeQueue((prev) => [...prev, ...keys]);
         for (const key of keys) {
           const level = JLPT_BADGE_LEVELS[key];
@@ -501,7 +502,7 @@ export default function Dashboard() {
             setAchievementQueue(prev => [...prev, { kind: "jlpt", level }]);
           }
         }
-      }
+      } catch(error){if(!cancelled)console.error("Error checking badges:",error);}
     };
     void load().catch(err => { clearTimeout(timeout); if (!cancelled) { console.error("[dashboard load]", err); setLoadFailed(true); } });
     return () => { cancelled = true; clearTimeout(timeout); controller.abort(); };
@@ -521,8 +522,10 @@ export default function Dashboard() {
     try {
       // Sync locally queued review events before checking which days qualify.
       // A user may have left Study while grades were still being uploaded.
-      await flushReviewQueue(user.id);
+      const first=await flushReviewQueue(user.id);
       const pendingReviews = await flushReviewQueue(user.id);
+      if(first.flushed+pendingReviews.flushed>0){invalidateStreak(user.id);invalidateBadges(user.id);}
+      if(dashboardAccountRef.current!==user.id)return;
       if (pendingReviews.remaining > 0) {
         setStreakSyncResult({
           message: `${pendingReviews.remaining} review${pendingReviews.remaining === 1 ? "" : "s"} still waiting to sync. Reconnect and try again.`,
@@ -530,10 +533,8 @@ export default function Dashboard() {
         });
         return;
       }
-      const { data: reconciled, error } = await supabase
-        .rpc("reconcile_study_streak")
-        .abortSignal(AbortSignal.timeout(12000));
-      if (error) throw error;
+      const reconciled=await reconcileStreakCached(user.id,true);
+      if(dashboardAccountRef.current!==user.id)return;
       if (typeof reconciled !== "number" || !Number.isFinite(reconciled) || reconciled < 0) {
         throw new Error("Invalid streak response");
       }
