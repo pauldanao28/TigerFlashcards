@@ -31,6 +31,7 @@ function ContextLane({ userId, cardId, level }: { userId: string; cardId: string
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [index, setIndex] = useState(0);
   const [hint, setHint] = useState(false);
   const [revealed, setRevealed] = useState(false);
@@ -41,6 +42,7 @@ function ContextLane({ userId, cardId, level }: { userId: string; cardId: string
     active.current = controller;
     setBusy(true);
     setError("");
+    setNotice("");
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
@@ -61,6 +63,7 @@ function ContextLane({ userId, cardId, level }: { userId: string; cardId: string
       if (!parsed) throw new Error("Invalid practice response.");
       if (controller.signal.aborted || active.current !== controller) return;
       setContexts(parsed);
+      setNotice(typeof data?.notice === "string" ? data.notice : "");
       setLoaded(true);
       setIndex(action === "generate" && expectedCount !== undefined && parsed.length > expectedCount ? expectedCount : 0);
       setHint(false);
@@ -87,6 +90,7 @@ function ContextLane({ userId, cardId, level }: { userId: string; cardId: string
   const count = batchSize(contexts.length);
   return <div className="space-y-3 text-sm text-slate-700 dark:text-slate-100">
     {busy && <p role="status" className="text-xs text-indigo-600 dark:text-indigo-300">{loaded ? "Preparing new practice…" : "Loading saved practice…"}</p>}
+    {notice && <p role="status" className="text-xs text-indigo-600 dark:text-indigo-300">{notice}</p>}
     {error && <div role="alert" className="space-y-2">
       <p className="text-xs text-rose-600 dark:text-rose-300">{error}</p>
       <button type="button" onClick={() => void request("load")} disabled={busy} className="text-xs font-bold text-indigo-700 dark:text-indigo-300 underline">Reload saved contexts</button>

@@ -2,13 +2,14 @@
 import { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { motion, useMotionValue, useTransform } from "framer-motion";
-import { Star, Lightbulb, Loader2, X, Expand } from "lucide-react";
+import { Star, Lightbulb, Loader2, X, Expand, MessageCircle } from "lucide-react";
 import { FlashcardData, KanjiMnemonic } from "@/lib/types";
 import { suruLabel } from "@/lib/verbConjugation";
 import { supabase } from "@/lib/supabase";
 import { translations } from "@/lib/languages";
 import { speak } from "@/lib/tts";
 import { useAppAlert } from "@/context/AlertContext";
+import RealLifeContexts from "@/components/RealLifeContexts";
 import { authedFetch } from "@/lib/authedFetch";
 
 // Only kanji carry a radical/origin story worth explaining — hiragana, katakana,
@@ -68,6 +69,7 @@ export default function Flashcard({
   const [isReady, setIsReady] = useState(false);
   const [showMnemonic, setShowMnemonic] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
+  const [practiceKey, setPracticeKey] = useState<string | null>(null);
   const [teExample, setTeExample] = useState<{ jp: string; en: string } | null>(null);
   const [teExampleLoading, setTeExampleLoading] = useState(false);
   const [teExampleError, setTeExampleError] = useState(false);
@@ -679,7 +681,7 @@ export default function Flashcard({
     </div>
 
     {showDetails && typeof document !== "undefined" && createPortal(
-      <div className="fixed inset-0 z-[290] bg-black/60 flex items-end sm:items-center justify-center sm:p-4" onClick={() => setShowDetails(false)}>
+      <div className="fixed inset-0 z-[290] bg-black/60 flex items-end sm:items-center justify-center sm:p-4" onClick={() => { setShowDetails(false); setPracticeKey(null); }}>
         <section role="dialog" aria-modal="true" aria-label="Full flashcard details"
           onClick={(e) => e.stopPropagation()}
           className="bg-white text-slate-800 w-full sm:max-w-lg max-h-[90dvh] overflow-y-auto rounded-t-3xl sm:rounded-3xl p-5 sm:p-7 space-y-5 shadow-2xl"
@@ -690,7 +692,7 @@ export default function Flashcard({
               <h2 className="text-3xl font-black break-words mt-1">{card.japanese}</h2>
               <p className="text-sm text-slate-500 break-words">{card.reading}</p>
             </div>
-            <button onClick={() => setShowDetails(false)} aria-label="Close details" className="p-2 rounded-full bg-slate-100"><X size={20}/></button>
+            <button onClick={() => { setShowDetails(false); setPracticeKey(null); }} aria-label="Close details" className="p-2 rounded-full bg-slate-100"><X size={20}/></button>
           </div>
           <p className="text-lg font-semibold break-words">{card.english}</p>
           <div className="flex justify-center">
@@ -736,6 +738,13 @@ export default function Flashcard({
               <p className="text-base leading-relaxed">{card.exampleSentence.jp}</p>
               <p className="text-sm text-slate-500">{card.exampleSentence.en}</p>
             </div>
+          )}
+          {userId && (card.card_type ?? "vocabulary") === "vocabulary" && (
+            practiceKey === `${userId}:${card.id}`
+              ? <RealLifeContexts key={`${userId}:${card.id}`} userId={userId} cardId={card.id} defaultLevel={card.jlpt_level} />
+              : <button type="button" onClick={() => setPracticeKey(`${userId}:${card.id}`)} className="w-full flex items-center justify-center gap-2 rounded-xl bg-indigo-600 text-white font-bold text-sm py-3 active:scale-95 transition-all">
+                  <MessageCircle size={16} /> Use in real life
+                </button>
           )}
           {KANJI_RE.test(card.japanese) && (
             <div className="rounded-2xl bg-amber-50 p-4 space-y-3">
