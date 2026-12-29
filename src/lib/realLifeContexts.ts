@@ -13,6 +13,9 @@ export type RealLifeContext = {
 const fields = ["situation", "challenge", "hint", "answer", "meaning", "explanation"] as const;
 const sizes = [320, 250, 250, 250, 300, 400];
 const normalize = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{Z}\s]/gu, "");
+const japaneseScript = /[\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Han}]/u;
+// Check normalized text to also reject compatibility and half-width kana.
+const englishOnly = (text: string) => /[A-Za-z]/.test(text) && !japaneseScript.test(text.normalize("NFKC"));
 export function contextLevel(value: unknown): value is ContextLevel {
   return CONTEXT_LEVELS.includes(value as ContextLevel);
 }
@@ -31,9 +34,9 @@ export function parseContexts(value: unknown): RealLifeContext[] | null {
       if (typeof v !== "string" || !v.trim() || v.trim().length > sizes[i]) return null;
       entry[f] = v.trim();
     }
-    if ([entry.situation, entry.challenge, entry.hint, entry.meaning, entry.explanation].some(t => !/[A-Za-z]/.test(t))) return null;
+    if ([entry.situation, entry.challenge, entry.hint, entry.meaning, entry.explanation].some(t => !englishOnly(t))) return null;
     if (!/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(entry.answer)) return null;
-    // A challenge and hint must not reveal a complete reference answer.
+    // As a second guard, a challenge and hint must not reveal a complete reference answer.
     const answer = normalize(entry.answer);
     if ([entry.situation, entry.challenge, entry.hint].some(t => normalize(t).includes(answer))) return null;
     output.push(entry);

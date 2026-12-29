@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import * as helpers from "../src/lib/realLifeContexts.ts";
+import * as limits from "../src/lib/aiLimits.ts";
 const cardId = "11111111-1111-1111-1111-111111111111";
 const userId = "22222222-2222-2222-2222-222222222222";
 const otherId = "33333333-3333-3333-3333-333333333333";
@@ -28,10 +29,31 @@ test("batches are capped at ten, and invalid or repeated content is rejected", (
   assert.equal(helpers.mergeGenerated([...prior, fixture(9)], [fixture(10)]), null);
 });
 
+test("all English fields reject partial Japanese clues, including normalized compatibility kana", () => {
+  const englishFields = ["situation", "challenge", "hint", "meaning", "explanation"];
+  for (const field of englishFields) {
+    for (const fragment of ["品物", "しな", "カタ", "ｶﾀ", "㋐", "ー", "々", "𠮷"]) {
+      const mixed = {...fixture(1), [field]: `Try using ${fragment} politely.`};
+      assert.equal(helpers.parseContexts([mixed]), null, `${field}: ${fragment}`);
+      assert.equal(helpers.mergeGenerated([], [mixed, fixture(2), fixture(3)]), null);
+    }
+  }
+  assert.deepEqual(helpers.parseContexts([fixture(1)]), [fixture(1)]);
+});
+
+function loadCommonJS(path, require) {
+  const source=readFileSync(new URL(path,import.meta.url),"utf8");
+  const {outputText}=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}});
+  const module={exports:{}};
+  new Function("require","module","exports",outputText)(require,module,module.exports);
+  return module.exports;
+}
+
 function harness() {
   const rows = new Map();
   let calls = 0, usage = 0, generated = 0;
-  let allow = true, block = null, malformed = false;
+  let allow = true, block = null, malformed = false, mixedClue = false;
+  let meterFailure = null, profile = {is_admin:false,is_premium:false};
   let user = {id:userId};
   const keyOf = key => [key.user_id,key.card_id,key.level].join(":");
   class Query {
@@ -64,32 +86,55 @@ function harness() {
       if(block)await block;
       const count=Number(prompt.match(/exactly (\d+)/)[1]);
       const group=Array.from({length:count},()=>fixture(++generated));
+      if(mixedClue)group[0].hint="Try using 品物 politely.";
       return {response:{text:()=>JSON.stringify(malformed ? [fixture(1),fixture(1),fixture(1)] : group)}};
     }};}
   }
-  const source = readFileSync(new URL("../src/app/api/real-life-contexts/route.ts", import.meta.url),"utf8");
-  const {outputText} = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}});
-  const module={exports:{}};
+  // Use the actual production rate limiter, mocking only the Supabase adapter.
+  // This catches a missing strict option at the route as well as a broken strict policy.
+  const rateLimit=loadCommonJS("../src/lib/rateLimit.ts",name=>{
+    if(name==="@/lib/aiLimits")return limits;
+    if(name==="@supabase/supabase-js")return {createClient:()=>({
+      from:table=>{
+        assert.equal(table,"profiles");
+        return {select:()=>({eq:()=>({maybeSingle:async()=>({data:profile})})})};
+      },
+      rpc:async(name,args)=>{
+        assert.equal(name,"increment_ai_usage");
+        assert.equal(args.p_user_id,userId);
+        assert.equal(args.p_endpoint,"quiz_sentences");
+        assert.equal(args.p_by_amount,1);
+        usage++;
+        if(meterFailure==="error")return {data:null,error:{message:"mock unavailable"}};
+        if(meterFailure==="throw")throw Error("mock unavailable");
+        if(meterFailure==="missing")return {data:null,error:null};
+        if(meterFailure==="zero")return {data:0,error:null};
+        return {data:allow?usage:100,error:null};
+      }
+    })};
+    throw Error("Unexpected limiter import "+name);
+  });
   const require=name=>{
     if(name==="node:crypto")return {randomUUID:()=>crypto.randomUUID()};
     if(name==="next/server")return {NextResponse:{json:(data,init)=>Response.json(data,init)}};
     if(name==="@supabase/supabase-js")return {createClient:()=>({from:table=>new Query(table)})};
     if(name==="@google/generative-ai")return {GoogleGenerativeAI:FakeAI};
     if(name==="@/lib/apiAuth")return {getAuthedUser:async()=>user};
-    if(name==="@/lib/rateLimit")return {checkAndRecordUsage:async()=>{usage++;return {allowed:allow};}};
+    if(name==="@/lib/rateLimit")return rateLimit;
     if(name==="@/lib/realLifeContexts")return helpers;
     throw Error("Unexpected import "+name);
   };
   const original = process.env.GOOGLE_GEMINI_API_KEY;
   process.env.GOOGLE_GEMINI_API_KEY="mock-only";
-  new Function("require","module","exports",outputText)(require,module,module.exports);
-  const call = (action,count,overrides={})=>module.exports.POST(new Request("https://mock.invalid",{
+  const route=loadCommonJS("../src/app/api/real-life-contexts/route.ts",require);
+  const call = (action,count,overrides={})=>route.POST(new Request("https://mock.invalid",{
     method:"POST",headers:{authorization:"Bearer mock-token"},body:JSON.stringify({
       cardId,expectedUserId:user?.id,level:"N4",action,expectedCount:count,...overrides,
     }),
   }));
   return {call, rows, get calls(){return calls}, get usage(){return usage}, setUser:v=>user=v, setAllowed:v=>allow=v,
-    hold:promise=>block=promise, malformed:v=>malformed=v,
+    hold:promise=>block=promise, malformed:v=>malformed=v, mixedClue:v=>mixedClue=v,
+    setMeterFailure:v=>meterFailure=v, setProfile:v=>profile=v, rateLimit,
     restore:()=>{if(original===undefined)delete process.env.GOOGLE_GEMINI_API_KEY;else process.env.GOOGLE_GEMINI_API_KEY=original;}};
 }
 test("authenticated loads/stale requests never generate; explicit batches persist 3+3+3+1 and isolate level/account", async()=>{
@@ -140,6 +185,69 @@ test("parallel requests are fenced before usage, failure unlocks without partial
     assert.equal((await (await h.call("load")).json()).contexts.length,6);
   }finally{h.restore();}
 });
+test("usage RPC failure and invalid meter data stop every paid call and release the lease", async()=>{
+  const h=harness();
+  try{
+    h.setMeterFailure("error");
+    assert.equal((await h.call("generate",0)).status,503);
+    assert.equal(h.calls,0);
+    assert.equal(h.usage,1);
+    assert.deepEqual((await (await h.call("load")).json()).contexts,[]);
+    assert.equal(h.usage,1);
+    h.setMeterFailure(null);
+    const first=await h.call("generate",0);
+    assert.equal(first.status,200);
+    const saved=(await first.json()).contexts;
+    assert.equal(saved.length,3);
+    assert.equal(h.calls,1);
+    for(const failure of ["error","throw","missing","zero"]){
+      h.setMeterFailure(failure);
+      assert.equal((await h.call("generate",3)).status,503);
+      assert.equal(h.calls,1);
+      assert.deepEqual((await (await h.call("load")).json()).contexts,saved);
+      for(const row of h.rows.values())assert.equal(row.lease_token,null);
+    }
+    h.setMeterFailure(null);
+    assert.equal((await h.call("generate",3)).status,200);
+    assert.equal(h.calls,2);
+  }finally{h.restore();}
+});
+
+test("only strict usage callers fail closed; existing limits and admin exemption remain", async()=>{
+  const h=harness();
+  try{
+    h.setMeterFailure("error");
+    const legacy=await h.rateLimit.checkAndRecordUsage(userId,"quiz_sentences");
+    assert.deepEqual(legacy,{allowed:true,limit:8,used:0});
+    const strict=await h.rateLimit.checkAndRecordUsage(userId,"quiz_sentences",1,{failClosed:true});
+    assert.deepEqual(strict,{allowed:false,limit:8,used:0,unavailable:true});
+    h.setMeterFailure(null);
+    h.setProfile({is_admin:false,is_premium:true});
+    const premium=await h.rateLimit.checkAndRecordUsage(userId,"quiz_sentences",1,{failClosed:true});
+    assert.equal(premium.limit,30);
+    assert.equal(premium.allowed,true);
+    h.setProfile({is_admin:true,is_premium:false});
+    h.setMeterFailure("error");
+    const before=h.usage;
+    assert.equal((await h.call("generate",0)).status,200);
+    assert.equal(h.usage,before);
+  }finally{h.restore();}
+});
+
+test("mixed Japanese clue generation rejects the whole batch with no cache write", async()=>{
+  const h=harness();
+  try{
+    assert.equal((await h.call("generate",0)).status,200);
+    const saved=(await (await h.call("load")).json()).contexts;
+    h.mixedClue(true);
+    assert.equal((await h.call("generate",3)).status,502);
+    assert.deepEqual((await (await h.call("load")).json()).contexts,saved);
+    h.mixedClue(false);
+    assert.equal((await h.call("generate",3)).status,200);
+    assert.equal((await (await h.call("load")).json()).contexts.length,6);
+  }finally{h.restore();}
+});
+
 test("migration and UI contract: own-row RLS, server-only writes, explicit generation and hidden reference",()=>{
   const sql=readFileSync(new URL("../supabase/migrations/20261229142100_add_real_life_context_cache.sql",import.meta.url),"utf8");
   assert.match(sql,/primary key \(user_id, card_id, level\)/);
