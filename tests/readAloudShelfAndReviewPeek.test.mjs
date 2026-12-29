@@ -1,0 +1,208 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { readAloudKey, readAloudShelfKey, emptyReadAloudShelf, parseReadAloudShelf, saveReadAloudPassage, removeReadAloudPassage, readAloudPassageKey, completeReadAloud, setReadAloudTarget, readAloudSnapshot, mutateReadAloudStorage, readAloudMutationLock } from "../src/lib/readAloudSession.ts";
+import { getRecentlyReviewedPeek } from "../src/lib/recentlyReviewedPeek.ts";
+
+const passage = n => ({ text: "今日は散歩します。" + n, meaning: "Today I'll walk.", vocabulary: [{word:"散歩",reading:"さんぽ",meaning:"walk"}], questions:[{question:"What?",answer:"Walk."}] });
+const session = n => ({version:1,level:"N4",minutes:2,target:5,completed:0,understood:false,passage:passage(n)});
+const read = path => readFileSync(new URL("../" + path, import.meta.url), "utf8");
+
+test("shelf retains exact passage, target, understanding and manual reads across restarts and switching",()=>{
+  const a = {...session(1),understood:true,completed:2}, b = session(2);
+  let shelf = saveReadAloudPassage(emptyReadAloudShelf(),a,"walk",100);
+  shelf = saveReadAloudPassage(shelf,b,"",200);
+  const restored = parseReadAloudShelf(JSON.stringify(shelf));
+  assert.deepEqual(restored,shelf);
+  const saved = restored.entries.find(entry=>readAloudPassageKey(entry.session)===readAloudPassageKey(a));
+  assert.deepEqual(saved.session,a);
+  const more = completeReadAloud(saved.session);
+  const updated = saveReadAloudPassage(restored,setReadAloudTarget(more,7),"ignored",300);
+  assert.equal(updated.entries.length,2);
+  assert.equal(updated.entries[0].label,"walk");
+  assert.equal(updated.entries[0].session.completed,3);
+  assert.equal(updated.entries[0].session.target,7);
+  assert.deepEqual(updated.entries[0].session.passage,a.passage);
+  assert.deepEqual(updated.entries[1].session,b);
+  assert.equal(completeReadAloud(b),b);
+});
+test("five-passage cap never evicts, updates and explicit exact removal preserve other passages",()=>{
+  let shelf=emptyReadAloudShelf();
+  for(let i=0;i<5;i++)shelf=saveReadAloudPassage(shelf,session(i),"",i);
+  const before=JSON.stringify(shelf);
+  assert.equal(saveReadAloudPassage(shelf,session(5),"",10),null);
+  assert.equal(JSON.stringify(shelf),before);
+  const a={...session(1),understood:true,completed:1};
+  const updated=saveReadAloudPassage(shelf,a,"updated",11);
+  assert.equal(updated.entries.length,5);
+  const removed=removeReadAloudPassage(updated,readAloudPassageKey(a));
+  assert.equal(removed.entries.length,4);
+  assert.equal(removed.entries.some(x=>readAloudPassageKey(x.session)===readAloudPassageKey(a)),false);
+  assert.equal(saveReadAloudPassage(removed,session(5),"",12).entries.length,5);
+  assert.equal(updated.entries[0].session.completed,1);
+});
+test("invalid and duplicate stored entries cannot silently replace the shelf; keys isolate accounts",()=>{
+  assert.deepEqual(parseReadAloudShelf(null),emptyReadAloudShelf());
+  const shelf=saveReadAloudPassage(emptyReadAloudShelf(),session(1),"",1);
+  for(const invalid of ["{",JSON.stringify({...shelf,version:2}),JSON.stringify({...shelf,entries:[...shelf.entries,...shelf.entries]}),JSON.stringify({...shelf,entries:[{...shelf.entries[0],session:{...session(1),completed:2}}]})])assert.equal(parseReadAloudShelf(invalid),null);
+  assert.notEqual(readAloudShelfKey("a"),readAloudShelfKey("b"));
+  assert.notEqual(readAloudShelfKey("a"),readAloudKey("a"));
+});
+test("quick peek returns only the selected loaded content, never a score or stale account",()=>{
+  const cards=[{id:"1",japanese:"散歩",reading:"さんぽ",english:"walk",scores:{jp_to_en:{pass:1}},exampleSentence:{jp:"公園を散歩します。",en:"I walk in the park."}},{id:"2",japanese:"本",reading:"ほん",english:"book"}];
+  const before=structuredClone(cards);
+  let peek=getRecentlyReviewedPeek(cards,"1","a","a","a");
+  assert.equal(peek.japanese,"散歩");
+  assert.equal(peek.exampleSentence.jp,cards[0].exampleSentence.jp);
+  assert.equal("scores" in peek,false);
+  peek.exampleSentence.jp="changed";
+  assert.deepEqual(cards,before);
+  for(const args of [["1","a","b","a"],["1","a","a","b"],["1",undefined,"a","a"],["missing","a","a","a"]]) assert.equal(getRecentlyReviewedPeek(cards,...args),null);
+});
+test("Read Aloud uses explicit Generate only, account-keyed shelf and current draft confirmation",()=>{
+  const ui=read("src/components/ReadingAloudDrill.tsx");
+  assert.equal((ui.match(/authedFetch\("/g)||[]).length,1);
+  assert.ok(ui.includes("if (current.current || pending.current) return"));
+  assert.ok(ui.includes("mutateReadAloudStorage(window.localStorage,userId,action,Date.now())"));
+  assert.ok(ui.includes('kind:"resume",passageKey,expected:active,expectedSaved'));
+  assert.ok(ui.includes("current unsaved passage will be replaced"));
+  assert.ok(ui.includes("Finished reading once"));
+  assert.ok(ui.includes("Save to shelf"));
+  assert.ok(ui.includes("Shelf is full"));
+  assert.ok(read("src/app/quizzes/page.tsx").includes("key={userId} userId={userId}"));
+});
+test("Recently Reviewed peek keeps same Study card and grade shortcuts disabled",()=>{
+  const ui=read("src/components/StudyView.tsx");
+  const block=ui.slice(ui.indexOf("{/* History Modal"),ui.indexOf("{/* Quick Settings Modal"));
+  assert.ok(block.includes("setPeekCardId(c.id)"));
+  assert.ok(block.includes("onClick={() => togglePriority(c)}"));
+  assert.ok(block.includes("Back to history"));
+  assert.ok(block.includes("Back to study"));
+  assert.ok(block.includes("inert={!!peekCardId}"));
+  assert.doesNotMatch(block,/setCurrentCard|setIsFlipped|handleScore|authedFetch|supabase\./);
+  assert.ok(ui.includes("if (historyOpenRef.current) return;"));
+  assert.ok(ui.includes("if (!currentCard || !user || historyOpenRef.current) return;"));
+  assert.ok(ui.includes("inert={showHistoryModal}"));
+  assert.ok(ui.includes("active && !isMiniMode && !reflexMode"));
+  assert.ok(ui.includes("historyOwner?.userId === user?.id"));
+});
+
+const deviceStorage=()=>{
+  const map=new Map();
+  return {getItem:key=>map.get(key)??null,setItem:(key,value)=>map.set(key,value),removeItem:key=>map.delete(key)};
+};
+const apply=(storage,action,userId="account")=>mutateReadAloudStorage(storage,userId,action,123);
+const generated=(storage,n)=>apply(storage,{kind:"generated",session:session(n)});
+const save=(storage,s)=>apply(storage,{kind:"save",session:s,label:""});
+const keyOf=s=>readAloudPassageKey(s);
+
+test("two tabs with stale shelf [A]: B adds C, then A saves its visible B, all three survive",()=>{
+  const storage=deviceStorage(),a=session(1),b=session(2),c=session(3);
+  assert.equal(generated(storage,1).status,"ok");
+  assert.equal(save(storage,a).status,"ok");
+  const stale=readAloudSnapshot(storage,"account");
+  assert.equal(apply(storage,{kind:"new",expected:a,expectedSaved:true}).status,"ok");
+  assert.equal(generated(storage,3).status,"ok");
+  assert.equal(save(storage,c).status,"ok");
+  // Tab A's explicit Save still refers to B; never replace C's active practice.
+  assert.deepEqual(stale.shelf.entries.map(x=>x.session),[a]);
+  assert.equal(save(storage,b).status,"ok");
+  const final=readAloudSnapshot(storage,"account");
+  assert.deepEqual(final.shelf.entries.map(x=>x.session),[b,c,a]);
+  assert.deepEqual(final.active,c);
+});
+test("remove only requested passage on latest shelf; background progress cannot resurrect a deleted passage",()=>{
+  const storage=deviceStorage(),a=session(1),b=session(2);
+  generated(storage,1);save(storage,a);save(storage,b);
+  const stale=readAloudSnapshot(storage,"account");
+  assert.equal(apply(storage,{kind:"remove",passageKey:keyOf(a)}).status,"ok");
+  assert.equal(apply(storage,{kind:"understood",passageKey:keyOf(a)}).status,"ok");
+  assert.equal(apply(storage,{kind:"repeat",passageKey:keyOf(a)}).status,"ok");
+  const latest=readAloudSnapshot(storage,"account");
+  assert.equal(latest.active.completed,1);
+  assert.deepEqual(latest.shelf.entries.map(x=>x.session),[b]);
+  assert.equal(stale.shelf.entries.length,2);
+  assert.equal(apply(storage,{kind:"remove",passageKey:keyOf(a)}).status,"missing");
+});
+test("two same-passage repeat intents use the latest count, and stale save cannot undo target",()=>{
+  const storage=deviceStorage(),a=session(1);
+  generated(storage,1);save(storage,a);
+  apply(storage,{kind:"understood",passageKey:keyOf(a)});
+  apply(storage,{kind:"target",passageKey:keyOf(a),target:8});
+  const stale=readAloudSnapshot(storage,"account").active;
+  apply(storage,{kind:"repeat",passageKey:keyOf(stale)});
+  apply(storage,{kind:"repeat",passageKey:keyOf(stale)});
+  apply(storage,{kind:"target",passageKey:keyOf(stale),target:3});
+  assert.equal(save(storage,stale).status,"ok");
+  let latest=readAloudSnapshot(storage,"account");
+  assert.equal(latest.active.completed,2);
+  assert.equal(latest.active.target,3);
+  assert.deepEqual(latest.shelf.entries[0].session,latest.active);
+  assert.equal(apply(storage,{kind:"target",passageKey:keyOf(stale),target:1}).status,"changed");
+  for(let i=0;i<3;i++)apply(storage,{kind:"repeat",passageKey:keyOf(stale)});
+  latest=readAloudSnapshot(storage,"account");
+  assert.equal(latest.active.completed,3);
+  assert.equal(latest.active.target,3);
+});
+test("fresh cap, explicit deletion, and stale replacement confirmations across account tabs",()=>{
+  const storage=deviceStorage();
+  generated(storage,1);
+  for(let i=1;i<=5;i++)assert.equal(save(storage,session(i)).status,"ok");
+  assert.equal(save(storage,session(6)).status,"full");
+  assert.equal(readAloudSnapshot(storage,"account").shelf.entries.length,5);
+  apply(storage,{kind:"remove",passageKey:keyOf(session(5))});
+  assert.equal(save(storage,session(6)).status,"ok");
+  const old=readAloudSnapshot(storage,"account").active;
+  apply(storage,{kind:"understood",passageKey:keyOf(old)});
+  assert.equal(apply(storage,{kind:"resume",expected:old,expectedSaved:true,passageKey:keyOf(session(2))}).status,"changed");
+  const latest=readAloudSnapshot(storage,"account").active;
+  assert.equal(apply(storage,{kind:"resume",expected:latest,expectedSaved:true,passageKey:keyOf(session(5))}).status,"missing");
+  assert.equal(apply(storage,{kind:"generated",session:session(7)}).status,"changed");
+  const other=readAloudSnapshot(storage,"other");
+  assert.equal(other.active,null);assert.equal(other.shelf.entries.length,0);
+  assert.notEqual(readAloudMutationLock("account"),readAloudMutationLock("other"));
+});
+test("partial write recovers retained higher shelf count; unreadable shelf is not overwritten",()=>{
+  const storage=deviceStorage(),a=session(1);generated(storage,1);save(storage,a);
+  apply(storage,{kind:"understood",passageKey:keyOf(a)});
+  const flaky={...storage,setItem(key,value){if(key===readAloudKey("account"))throw Error("denied");storage.setItem(key,value);}};
+  assert.equal(apply(flaky,{kind:"repeat",passageKey:keyOf(a)}).status,"storage-error");
+  let latest=readAloudSnapshot(storage,"account");
+  assert.equal(latest.active.completed,0);
+  assert.equal(latest.shelf.entries[0].session.completed,1);
+  assert.equal(apply(storage,{kind:"repeat",passageKey:keyOf(a)}).status,"ok");
+  latest=readAloudSnapshot(storage,"account");
+  assert.equal(latest.active.completed,2);
+  assert.equal(latest.shelf.entries[0].session.completed,2);
+  storage.setItem(readAloudShelfKey("account"),"{");
+  assert.equal(save(storage,a).status,"storage-error");
+  assert.equal(storage.getItem(readAloudShelfKey("account")),"{");
+});
+test("explicit stale save of a nonactive passage preserves newer shelf target and completed reads without replacing current passage",()=>{
+  const storage=deviceStorage(),a=session(1),c=session(3);
+  generated(storage,1);save(storage,a);
+  apply(storage,{kind:"understood",passageKey:keyOf(a)});
+  apply(storage,{kind:"target",passageKey:keyOf(a),target:8});
+  const stale=readAloudSnapshot(storage,"account").active;
+  apply(storage,{kind:"repeat",passageKey:keyOf(a)});
+  apply(storage,{kind:"target",passageKey:keyOf(a),target:3});
+  const latest=readAloudSnapshot(storage,"account").active;
+  assert.equal(apply(storage,{kind:"new",expected:latest,expectedSaved:true}).status,"ok");
+  generated(storage,3);
+  assert.equal(save(storage,stale).status,"ok");
+  const result=readAloudSnapshot(storage,"account");
+  assert.deepEqual(result.active,c);
+  assert.equal(result.shelf.entries[0].session.target,3);
+  assert.equal(result.shelf.entries[0].session.completed,1);
+});
+test("account-scoped lock, storage event, mount lifetime guard and latest mutation wiring",()=>{
+  const ui=read("src/components/ReadingAloudDrill.tsx");
+  assert.ok(ui.includes("navigator.locks.request(readAloudMutationLock(userId),apply)"));
+  assert.ok(ui.includes('window.addEventListener("storage",onStorage)'));
+  assert.ok(ui.includes('window.removeEventListener("storage",onStorage)'));
+  assert.ok(ui.includes("generation===mountGeneration.current"));
+  assert.ok(ui.includes('mutate({kind:"save",session:active,label:topic})'));
+  assert.ok(ui.includes('mutate({kind:"repeat",passageKey:readAloudPassageKey(active)})'));
+  assert.doesNotMatch(ui,/persistShelf\(|window\.localStorage\.setItem/);
+  assert.ok(ui.includes("if(!device.readable||device.active)return"));
+});

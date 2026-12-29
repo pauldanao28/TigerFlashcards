@@ -37,6 +37,7 @@ import SentenceQuiz from "@/components/SentenceQuiz";
 import ListeningQuiz from "@/components/ListeningQuiz";
 import AddWordsSheet from "@/components/AddWordsSheet";
 import { FlashcardData } from "@/lib/types";
+import { getRecentlyReviewedPeek } from "@/lib/recentlyReviewedPeek";
 import { upsertScoreOrQueue, flushScoreQueue, readScoreQueue } from "@/lib/offlineScoreQueue";
 import { enqueueReview, flushReviewQueue, readReviewQueue } from "@/lib/offlineReviewQueue";
 import { useIsMiniViewport } from "@/lib/useMiniViewport";
@@ -397,7 +398,13 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
   const [pendingWordCount, setPendingWordCount] = useState(0);
   const [blocklist, setBlocklist] = useState<string[]>([]);
-  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [historyOwner, setHistoryOwner] = useState<{ userId: string; deckId: string } | null>(null);
+  const [peekCardId, setPeekCardId] = useState<string | null>(null);
+  const historyOpenRef = useRef(false);
+  const historyCloseRef = useRef<HTMLButtonElement>(null);
+  const peekBackRef = useRef<HTMLButtonElement>(null);
+  const peekReturnRef = useRef<HTMLButtonElement | null>(null);
+  const studyMainRef = useRef<HTMLElement>(null);
   const [showQuickSettings, setShowQuickSettings] = useState(false);
   const [showQuickMenu, setShowQuickMenu] = useState(false);
   const { friends, fetchFriends, socialToast, dismissSocialToast } = useFriendsContext();
@@ -522,6 +529,40 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   const [sfxEnabled, setSfxEnabled] = useState(true);
   const [swipeOnly, setSwipeOnly] = useState(false);
   const [reflexMode, setReflexMode] = useState(false);
+  // Do not expose old deck data after an account/deck switch, or interrupt the reflex stopwatch.
+  const canOpenHistory = !!user?.id && !!defaultDeckId && active && !isMiniMode && !reflexMode &&
+    completeDeckRef.current?.userId === user.id && completeDeckRef.current?.deckId === defaultDeckId;
+  const showHistoryModal = canOpenHistory && historyOwner?.userId === user?.id && historyOwner?.deckId === defaultDeckId;
+  function openHistoryModal() {
+    if (!canOpenHistory || !user || !defaultDeckId) return;
+    historyOpenRef.current = true;
+    setHistoryOwner({ userId: user.id, deckId: defaultDeckId });
+    setPeekCardId(null);
+    setShowQuickMenu(false);
+  }
+  function closeHistoryModal() {
+    historyOpenRef.current = false;
+    setHistoryOwner(null);
+    setPeekCardId(null);
+    peekReturnRef.current = null;
+    requestAnimationFrame(() => studyMainRef.current?.focus({ preventScroll: true }));
+  }
+  useEffect(() => {
+    if (historyOwner && !showHistoryModal) {
+      historyOpenRef.current = false;
+      setHistoryOwner(null);
+      setPeekCardId(null);
+      peekReturnRef.current = null;
+    }
+  }, [historyOwner, showHistoryModal]);
+  useEffect(() => {
+    if (!showHistoryModal) return;
+    if (peekCardId) peekBackRef.current?.focus({ preventScroll: true });
+    else if (peekReturnRef.current) {
+      peekReturnRef.current.isConnected ? peekReturnRef.current.focus({ preventScroll: true }) : historyCloseRef.current?.focus();
+      peekReturnRef.current = null;
+    } else historyCloseRef.current?.focus({ preventScroll: true });
+  }, [showHistoryModal, peekCardId]);
   const [showMiniFilters, setShowMiniFilters] = useState(false);
   const [showMobileInsights, setShowMobileInsights] = useState(false);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
@@ -1252,7 +1293,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   };
   const handleScore = useCallback(
     async (isPass: boolean) => {
-      if (!currentCard || !user) return;
+      if (!currentCard || !user || historyOpenRef.current) return;
       // Race guard against any double-fire of a grade for the same card within
       // milliseconds (e.g. a double-tap or a stray duplicate event) — a short
       // self-resetting window rather than a lock that could stick if some future
@@ -1943,6 +1984,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   }, [currentCard?.id]);
 
   const onSwipe = (direction: "left" | "right") => {
+    if (historyOpenRef.current) return;
     // 🔥 IMPORTANT: Reset the flip state so the NEXT card
     // starts on the front side, whether swiped by mouse or thumb.
     setIsFlipped(false);
@@ -1953,6 +1995,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   useEffect(() => {
     if (!active) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (historyOpenRef.current) return;
       // 1. Ignore if typing or if key is being held down (auto-repeat)
       if (
         e.target instanceof HTMLInputElement ||
@@ -2130,6 +2173,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       .sort((a, b) => (b.last_reviewed_at || "").localeCompare(a.last_reviewed_at || ""))
       .slice(0, 20);
   }, [cards]);
+
+  const historyPeek = getRecentlyReviewedPeek(cards, peekCardId, historyOwner?.userId, user?.id, completeDeckRef.current?.userId);
 
   // Progress snapshots derived from existing study scores. These are not
   // longitudinal retention measurements; a true 7/30-day rate needs review events.
@@ -2408,7 +2453,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   return (
     <>
       {/* 1. Add the opening fragment here */}
-      <main className="fixed inset-0 md:left-56 h-[100dvh] w-full md:w-auto bg-slate-50 flex flex-col items-center overflow-hidden touch-none font-sans select-none pb-safe">
+      <main ref={studyMainRef} tabIndex={-1} inert={showHistoryModal} className="fixed inset-0 md:left-56 h-[100dvh] w-full md:w-auto bg-slate-50 flex flex-col items-center overflow-hidden touch-none font-sans select-none pb-safe">
         {hasOnboarded === false && (
           <OnboardingModal
             defaultName={
@@ -2794,9 +2839,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                       <ChartNoAxesColumn size={19} className="text-indigo-500" />
                     </button>
                     <button
-                      onClick={() => { setShowHistoryModal(true); setShowQuickMenu(false); }}
+                      type="button" onClick={openHistoryModal} disabled={!canOpenHistory} aria-label={reflexMode ? "Turn off Reflex Mode to open Recently Reviewed" : "Recently Reviewed"}
                       className="flex items-center justify-center w-11 h-11 rounded-2xl border border-white bg-white shadow-sm active:scale-95 transition-all"
-                      title="Recently Reviewed"
+                      title={reflexMode ? "Turn off Reflex Mode to open Recently Reviewed" : "Recently Reviewed"}
                     >
                       <History size={18} className="text-slate-500" />
                     </button>
@@ -2929,9 +2974,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                     )}
                   </button>
                   <button
-                    onClick={() => { setShowHistoryModal(true); setShowQuickMenu(false); }}
+                    type="button" onClick={openHistoryModal} disabled={!canOpenHistory} aria-label={reflexMode ? "Turn off Reflex Mode to open Recently Reviewed" : "Recently Reviewed"}
                     className="flex items-center justify-center w-12 h-12 rounded-2xl border bg-white border-slate-50 shadow-sm hover:scale-105 active:scale-95 transition-all"
-                    title="Recently Reviewed"
+                    title={reflexMode ? "Turn off Reflex Mode to open Recently Reviewed" : "Recently Reviewed"}
                   >
                     <History size={20} className="text-slate-500" />
                   </button>
@@ -3727,30 +3772,40 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       </AnimatePresence>
 
       {/* History Modal — last 20 reviewed words, rolling + deduped by construction */}
-      <AnimatePresence>
-        {showHistoryModal && (
+      {showHistoryModal && (
           <>
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               className="fixed inset-0 z-[220] bg-black/20"
-              onClick={() => setShowHistoryModal(false)}
+              onClick={closeHistoryModal}
             />
             <motion.div
               initial={{ y: 60, opacity: 0 }}
               animate={{ y: 0, opacity: 1 }}
               exit={{ y: 60, opacity: 0 }}
               transition={{ type: "spring", stiffness: 320, damping: 28 }}
-              className="fixed bottom-0 left-0 right-0 sm:bottom-auto sm:top-1/2 sm:left-1/2 sm:-translate-x-1/2 sm:-translate-y-1/2 z-[221] bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl border-t sm:border border-slate-100 p-6 w-full sm:max-w-sm max-h-[80vh] flex flex-col"
+              className="fixed bottom-0 left-0 right-0 sm:bottom-auto sm:top-1/2 sm:left-1/2 sm:-translate-x-1/2 sm:-translate-y-1/2 z-[221] bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl border-t sm:border border-slate-100 p-6 w-full sm:max-w-sm max-h-[80dvh] min-h-[min(22rem,65dvh)] flex flex-col"
               style={{ paddingBottom: "max(1.5rem, env(safe-area-inset-bottom))" }}
+              role="dialog" aria-modal="true" aria-label={peekCardId ? "Reviewed word" : "Recently Reviewed"}
+              onKeyDown={e => {
+                if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (peekCardId) setPeekCardId(null); else closeHistoryModal(); }
+                if (e.key !== "Tab") return;
+                const controls = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('button:not([disabled]), [href], [tabindex="0"]')).filter(el => !el.closest("[inert]") && el.getClientRects().length > 0);
+                if (!controls.length) return;
+                const first = controls[0], last = controls[controls.length - 1];
+                if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+                else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+              }}
             >
+              <div inert={!!peekCardId} className="flex min-h-0 flex-1 flex-col" style={{visibility:peekCardId ? "hidden" : "visible"}}>
               <div className="flex items-center justify-between mb-4 shrink-0">
                 <div className="flex items-center gap-2">
                   <History size={16} className="text-slate-400" />
                   <p className="text-slate-800 font-black text-sm uppercase tracking-tight">Recently Reviewed</p>
                 </div>
-                <button onClick={() => setShowHistoryModal(false)} className="text-slate-300 hover:text-slate-500">✕</button>
+                <button type="button" ref={historyCloseRef} onClick={closeHistoryModal} aria-label="Back to study" className="text-slate-300 hover:text-slate-500">✕</button>
               </div>
               <div className="flex-1 overflow-y-auto space-y-2 -mx-1 px-1">
                 {historyList.length === 0 ? (
@@ -3765,19 +3820,19 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                         key={c.id}
                         className="flex items-center justify-between gap-3 bg-slate-50 rounded-2xl px-4 py-3"
                       >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <p className="font-black text-slate-800 text-sm truncate">{c.japanese}</p>
+                        <button type="button" aria-label={"Quick peek " + c.japanese} onClick={e => { peekReturnRef.current = e.currentTarget; setPeekCardId(c.id); }} className="min-w-0 flex-1 text-left">
+                          <span className="flex items-center gap-1.5">
+                            <span className="font-black text-slate-800 text-sm truncate">{c.japanese}</span>
                             {c.jlpt_level && (
                               <span className={`shrink-0 text-[9px] font-black px-1.5 py-0.5 rounded-md border uppercase tracking-tighter ${JLPT_BADGE_COLOR[c.jlpt_level]}`}>
                                 {c.jlpt_level}
                               </span>
                             )}
-                          </div>
-                          <p className="text-slate-400 text-[11px] font-medium truncate">
+                          </span>
+                          <span className="block text-slate-400 text-[11px] font-medium truncate">
                             {c.reading} • {c.english}
-                          </p>
-                        </div>
+                          </span>
+                        </button>
                         <div className="shrink-0 flex items-center gap-2">
                           <span
                             className={`text-[10px] font-black px-2 py-1 rounded-full ${
@@ -3807,10 +3862,22 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                   })
                 )}
               </div>
+              </div>
+              {peekCardId && <section className="absolute inset-0 flex flex-col rounded-t-3xl sm:rounded-3xl bg-white p-6 overflow-y-auto" aria-label="Read-only word details">
+                <div className="flex items-center justify-between gap-2">
+                  <button type="button" ref={peekBackRef} onClick={()=>setPeekCardId(null)} className="text-xs font-bold text-indigo-700">← Back to history</button>
+                  <button type="button" onClick={closeHistoryModal} className="text-xs font-bold text-indigo-700">Back to study</button>
+                </div>
+                {historyPeek ? <div className="mt-5 space-y-4 text-slate-700">
+                  <div><p lang="ja" className="text-2xl font-black text-slate-900">{historyPeek.japanese}</p><p lang="ja" className="text-sm text-indigo-700">{historyPeek.reading}</p><p className="mt-2 font-semibold">{historyPeek.english}</p></div>
+                  {historyPeek.partOfSpeech && <p className="text-xs text-slate-500">{historyPeek.partOfSpeech}</p>}
+                  {historyPeek.exampleSentence && <div className="space-y-2 rounded-xl bg-slate-50 p-3"><p className="text-xs font-bold uppercase tracking-wide text-slate-500">Example</p><p lang="ja" className="font-semibold">{historyPeek.exampleSentence.jp}</p><p className="text-sm">{historyPeek.exampleSentence.en}</p>{historyPeek.exampleSentence.note && <p className="text-xs">{historyPeek.exampleSentence.note}</p>}</div>}
+                </div> : <p role="status" className="mt-5 text-sm text-slate-500">This card is no longer available.</p>}
+                <p className="mt-4 text-xs text-slate-500">Quick peek only. Your Study card and review score stay unchanged.</p>
+              </section>}
             </motion.div>
           </>
-        )}
-      </AnimatePresence>
+      )}
 
       {/* Quick Settings Modal — sound/card-behavior toggles only (not the whole
           Settings page), reachable from this page's own menu so they don't require
