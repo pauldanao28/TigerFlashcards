@@ -32,13 +32,20 @@ export function createStudyReadGate(now=Date.now){
 export function studyDeckMarkerKey(userId:string){return "flashkado-study-invalidated-"+userId;}
 export const STUDY_DECK_MUTATION_EVENT="flashkado:study-deck-mutated";
 let mutationSequence=0;
+// Shared by Cards and Study across SPA route remounts, independent of listeners
+// and storage availability. The persisted marker still handles other tabs.
+const studyDeckMemoryMarkers=new Map<string,string>();
 export function signalStudyDeckMutation(userId:string){
   if(typeof window==="undefined")return;
-  try{localStorage.setItem(studyDeckMarkerKey(userId),Date.now()+":"+ ++mutationSequence+":"+Math.random());}catch{}
+  const marker=Date.now()+":"+ ++mutationSequence+":"+Math.random();
+  studyDeckMemoryMarkers.set(userId,marker);
+  try{localStorage.setItem(studyDeckMarkerKey(userId),marker);}catch{}
   window.dispatchEvent(new CustomEvent(STUDY_DECK_MUTATION_EVENT,{detail:{userId}}));
 }
 export function readStudyDeckMarker(userId:string){
-  try{return localStorage.getItem(studyDeckMarkerKey(userId))??"";}catch{return "";}
+  let persisted="";
+  try{persisted=localStorage.getItem(studyDeckMarkerKey(userId))??"";}catch{}
+  return JSON.stringify([studyDeckMemoryMarkers.get(userId)??"",persisted]);
 }
 
 export function assertStudyReadCurrent(signal:AbortSignal,isCurrent:()=>boolean){

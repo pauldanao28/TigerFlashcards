@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createStudyReadGate,STUDY_DECK_TTL_MS,STUDY_RETENTION_TTL_MS,studyDeckScope,assertStudyReadCurrent,withStudyReadTimeout,readStudyPages,studyDeckMarkerKey,studyDeckSnapshotFresh,signalStudyDeckMutation,STUDY_DECK_MUTATION_EVENT } from "../src/lib/studyReadGate.ts";
+import { createStudyReadGate,STUDY_DECK_TTL_MS,STUDY_RETENTION_TTL_MS,studyDeckScope,assertStudyReadCurrent,withStudyReadTimeout,readStudyPages,studyDeckMarkerKey,studyDeckSnapshotFresh,signalStudyDeckMutation,readStudyDeckMarker,STUDY_DECK_MUTATION_EVENT } from "../src/lib/studyReadGate.ts";
 
 test("closed Insights performs no aggregate; explicit opening, overlapping opens and TTL coalesce",()=>{
   let now=0,calls=0;const gate=createStudyReadGate(()=>now);
@@ -78,6 +78,45 @@ test("explicit mutation dispatch remains available when localStorage write fails
     signalStudyDeckMutation("account");
     assert.equal(event.type,STUDY_DECK_MUTATION_EVENT);
     assert.equal(event.detail.userId,"account");
+  }finally{globalThis.window=beforeWindow;globalThis.localStorage=beforeStorage;}
+});
+test("unmounted Study invalidates warm deck on Cards mutation with denied storage, scoped to account",()=>{
+  const beforeWindow=globalThis.window,beforeStorage=globalThis.localStorage;
+  try{
+    globalThis.window={dispatchEvent(){}}; // No Study listener mounted.
+    globalThis.localStorage={setItem(){throw Error("denied")},getItem(){throw Error("denied")}};
+    const scope=studyDeckScope("route-account","deck");
+    const prior=readStudyDeckMarker("route-account");
+    const other=readStudyDeckMarker("other-account");
+    const record={scope,marker:prior,fetchedAt:1000};
+    assert.equal(studyDeckSnapshotFresh(record,scope,prior,2000),true);
+    signalStudyDeckMutation("route-account");
+    const remountMarker=readStudyDeckMarker("route-account");
+    assert.equal(studyDeckSnapshotFresh(record,scope,remountMarker,2000),false);
+    assert.equal(readStudyDeckMarker("other-account"),other);
+    const remountGate=createStudyReadGate(()=>2000);
+    const read=remountGate.begin(scope,STUDY_DECK_TTL_MS);
+    assert.ok(read);assert.ok(remountGate.finish(read,true));
+    assert.equal(remountGate.begin(scope,STUDY_DECK_TTL_MS),null);
+    const refreshed={scope,marker:remountMarker,fetchedAt:2000};
+    assert.equal(studyDeckSnapshotFresh(refreshed,scope,readStudyDeckMarker("route-account"),2001),true);
+    signalStudyDeckMutation("route-account");
+    assert.equal(studyDeckSnapshotFresh(refreshed,scope,readStudyDeckMarker("route-account"),2001),false);
+  }finally{globalThis.window=beforeWindow;globalThis.localStorage=beforeStorage;}
+});
+test("persisted cross-tab mutation remains visible even after an in-memory mutation",()=>{
+  const beforeWindow=globalThis.window,beforeStorage=globalThis.localStorage;
+  const persisted=new Map();
+  try{
+    globalThis.window={dispatchEvent(){}};
+    globalThis.localStorage={setItem:(k,v)=>persisted.set(k,v),getItem:k=>persisted.get(k)??null};
+    signalStudyDeckMutation("cross-tab-account");
+    const marker=readStudyDeckMarker("cross-tab-account");
+    const scope=studyDeckScope("cross-tab-account","deck");
+    const record={scope,marker,fetchedAt:1000};
+    persisted.set(studyDeckMarkerKey("cross-tab-account"),"other-tab");
+    assert.equal(studyDeckSnapshotFresh(record,scope,readStudyDeckMarker("cross-tab-account"),1001),false);
+    assert.equal(readStudyDeckMarker("cross-tab-other"),JSON.stringify(["",""]));
   }finally{globalThis.window=beforeWindow;globalThis.localStorage=beforeStorage;}
 });
 test("Study wiring keeps writes, explicit fresh Insights, local queue merge, full deck and mutation invalidation",()=>{
