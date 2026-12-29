@@ -1,0 +1,159 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {emptySyncState,passageId,parseSyncState,observe,replaySyncIntents,applyIntent,syncBytes} from "../src/lib/readAloudSyncState.ts";
+import {flushReadAloudIntents} from "../src/lib/readAloudSyncTransport.ts";
+import {appendIntent,acknowledgeOutbox,replaceBlockedIntent} from "../src/lib/readAloudSyncOutbox.ts";
+import {createReadAloudCoordinator,SYNC_DELAY,SYNC_MAX_DELAY} from "../src/lib/readAloudSyncCoordinator.ts";
+import {legacyToSyncState} from "../src/lib/readAloudSyncLegacy.ts";
+import {reviewAction,conflictPassage} from "../src/lib/readAloudSyncReview.ts";
+const token=n=>"12345678-1234-1234-1234-"+String(n).padStart(12,"0");
+const deviceA=token(1),deviceB=token(2);
+const op=(device,seq,intent)=>({device,seq,intent});
+const sample=async(n=1,completed=0,target=5)=>{const p={epoch:token(n+10),level:"N3",minutes:5,target,completed,understood:true,label:"Reading "+n,passage:{text:"文章"+n,meaning:"Meaning "+n,vocabulary:[{word:"文章",reading:"ぶんしょう",meaning:"sentence"}],questions:[{question:"Question",answer:"Answer"}]}};return [await passageId(p.passage),p]};
+const fresh=async()=>{const s=emptySyncState(),[id,p]=await sample();s.active=id;s.passages[id]=p;s.shelf=[id];return {s,id,p}};
+test("same-epoch two-device repetitions apply exactly once and cap the target",async()=>{
+  const {s,id,p}=await fresh(),r={kind:"repeat",id,epoch:p.epoch};
+  let out=replaySyncIntents(s,[op(deviceA,1,r),op(deviceB,1,r),op(deviceA,1,r)]);
+  assert.equal(out.state.passages[id].completed,2);assert.equal(out.accepted,3);
+  out=replaySyncIntents(out.state,[op(deviceA,2,r),op(deviceA,3,r),op(deviceA,4,r),op(deviceA,5,r)]);
+  assert.equal(out.state.passages[id].completed,5);assert.equal(out.state.ackThrough[deviceA],5);
+});
+test("target conflict, stale confirmation and restart epoch protect latest progress",async()=>{
+  const {s,id,p}=await fresh(),obs=observe(s);
+  let out=replaySyncIntents(s,[op(deviceA,1,{kind:"repeat",id,epoch:p.epoch}),op(deviceA,2,{kind:"target",id,epoch:p.epoch,target:1})]);
+  assert.equal(out.state.passages[id].completed,1);assert.ok(applyIntent(out.state,{kind:"stop",expected:obs}).conflict);
+  assert.ok(applyIntent(out.state,{kind:"target",id,epoch:p.epoch,target:0}).conflict);
+  const reset=applyIntent(out.state,{kind:"restart",observed:observe(out.state),nextEpoch:token(99)});
+  assert.equal(reset.state.passages[id].completed,0);
+  assert.ok(applyIntent(reset.state,{kind:"repeat",id,epoch:p.epoch}).conflict);
+});
+test("explicit removal rotates retained active epoch, stale save/repeat cannot resurrect, deliberate re-add requires observed tombstone",async()=>{
+ const {s,id,p}=await fresh();
+ const removed=applyIntent(s,{kind:"remove",observed:observe(s),nextEpoch:token(90),tombstone:token(91)});
+ assert.equal(removed.state.shelf.length,0);assert.equal(removed.state.active,id);
+ assert.ok(applyIntent(removed.state,{kind:"repeat",id,epoch:p.epoch}).conflict);
+ const save={kind:"save",id,epoch:token(90),label:"Saved",observedTombstone:null};
+ assert.ok(applyIntent(removed.state,save).conflict);
+ assert.deepEqual(applyIntent(removed.state,{...save,observedTombstone:token(91)}).state.shelf,[id]);
+});
+test("five saved cap and different active local draft remain unresolved without eviction",async()=>{
+ const {s}=await fresh();
+ for(let n=2;n<=5;n++){const [id,p]=await sample(n);s.shelf.push(id);s.passages[id]=p;}
+ const [id,p]=await sample(6);const next=applyIntent(s,{kind:"new",expected:observe(s),id,practice:p});
+ assert.equal(next.state.shelf.length,5);
+ assert.ok(applyIntent(next.state,{kind:"save",id,epoch:p.epoch,label:p.label,observedTombstone:null}).conflict);
+ const legacy=emptySyncState();legacy.active=id;legacy.passages[id]=p;
+ assert.ok(applyIntent(s,{kind:"import",state:legacy}).conflict);
+ assert.equal(s.shelf.length,5);
+});
+test("legacy merge uses max not sum, never drops current target below observed count",async()=>{
+ const {s,id,p}=await fresh(),legacy=structuredClone(s);s.passages[id].completed=2;legacy.passages[id].completed=3;legacy.passages[id].target=4;
+ const result=applyIntent(s,{kind:"import",state:legacy});
+ assert.equal(result.state.passages[id].completed,3);assert.equal(result.state.passages[id].target,5);
+ assert.equal(result.state.passages[id].epoch,p.epoch);
+});
+test("cloud validation validates content hash and payload shape; max-duration six passage fixture is within bound",async()=>{
+ const s=emptySyncState();
+ for(let n=1;n<=6;n++){const [,p]=await sample(n);p.passage.text=("文章"+n).repeat(2000);p.passage.meaning=("Example meaning "+n+" ").repeat(300).trim();const id=await passageId(p.passage);s.passages[id]=p;n===6?s.active=id:s.shelf.push(id);}
+ assert.ok(syncBytes(s)<262144);assert.deepEqual(await parseSyncState(s),s);
+ const malformed=structuredClone(s);malformed.passages[s.active].passage.text="changed";assert.equal(await parseSyncState(malformed),null);
+ assert.equal(await parseSyncState({...s,version:2}),null);
+ const oversized=structuredClone(s);oversized.passages[s.active].passage.text="余".repeat(100000);assert.equal(await parseSyncState(oversized),null);
+});
+test("CAS stale revision reload then reapply, lost response watermark deduplicates",async()=>{
+ const {s,id,p}=await fresh(),repeat={kind:"repeat",id,epoch:p.epoch};
+ let remote={revision:2,state:replaySyncIntents(s,[op(deviceB,1,repeat)]).state},reads=0,writes=0;
+ const api={read:async()=>{reads++;return {...remote,schema_version:1}},insert:async()=>null,update:async(rev,state)=>{writes++;if(rev!==remote.revision)return null;remote={revision:rev+1,state};return remote.revision}};
+ const result=await flushReadAloudIntents(api,{revision:1,state:s},[op(deviceA,1,repeat)],()=>true);
+ assert.equal(reads,1);assert.equal(writes,2);assert.equal(result.row.state.passages[id].completed,2);
+ const retry=await flushReadAloudIntents(api,undefined,[op(deviceA,1,repeat)],()=>true);
+ assert.equal(retry.accepted,1);assert.equal(writes,2);
+});
+test("concurrent first insert and auth revocation retain unacknowledged work",async()=>{
+ const {s}=await fresh(),intent={kind:"import",state:s};let remote=null,current=true,writes=0;
+ const api={read:async()=>remote&&({...remote,schema_version:1}),insert:async(state)=>{writes++;remote={revision:1,state};current=false;return 1},update:async()=>{throw Error("unexpected")}};
+ await assert.rejects(flushReadAloudIntents(api,null,[op(deviceA,1,intent)],()=>current),{name:"AbortError"});
+ current=true;
+ const retry=await flushReadAloudIntents(api,undefined,[op(deviceA,1,intent)],()=>current);assert.equal(retry.accepted,1);assert.equal(writes,1);
+});
+test("outbox acknowledges only exact device watermark, leaves later local intents, monotonic confirmed revision",async()=>{
+ const {s,id,p}=await fresh(),r={kind:"repeat",id,epoch:p.epoch};
+ let local={userId:"account",device:deviceA,nextSeq:1,confirmed:{revision:1,state:s},pending:[],legacyQueued:false,legacyAcknowledged:false};
+ local=appendIntent(appendIntent(local,r),r);
+ const row={revision:2,state:replaySyncIntents(s,[local.pending[0]]).state};
+ local=acknowledgeOutbox(local,row);assert.equal(local.pending.length,1);assert.equal(local.pending[0].seq,2);
+ assert.equal(acknowledgeOutbox(local,{revision:1,state:s}).confirmed.revision,2);
+});
+test("malformed remote and unresolved conflict never write over cloud",async()=>{
+ const {s,id,p}=await fresh(),r={kind:"repeat",id,epoch:p.epoch};let writes=0;
+ const api={read:async()=>({schema_version:2,revision:1,state:s}),insert:async()=>{writes++;return 1},update:async()=>{writes++;return 2}};
+ await assert.rejects(flushReadAloudIntents(api,undefined,[op(deviceA,1,r)],()=>true),/Malformed cloud/);
+ const result=await flushReadAloudIntents(api,{revision:1,state:s},[op(deviceA,2,r)],()=>true);
+ assert.ok(result.conflict);assert.equal(result.accepted,0);assert.equal(writes,0);
+});
+
+test("legacy import retains exact passage, progress and source keys; malformed legacy is not reset",async()=>{
+ const {s,id,p}=await fresh();
+ const {epoch,label,...fields}=p;fields.completed=2;
+ const activeRaw=JSON.stringify({version:1,...fields}),shelfRaw=JSON.stringify({version:1,entries:[{session:{version:1,...fields},label,lastPracticed:3}]});
+ const legacy=await legacyToSyncState({activeRaw,shelfRaw});
+ assert.equal(legacy.active,id);assert.equal(legacy.passages[id].completed,2);
+ await assert.rejects(legacyToSyncState({activeRaw:"broken",shelfRaw}),/unreadable/);
+});
+test("coordinator batches 100 local taps without per-tap reads/writes, max delay and fresh reopen TTL",async()=>{
+ const {s,id,p}=await fresh();let now=1000,reads=0,writes=0,tasks=new Map(),nextTimer=0;
+ let local={userId:"account",device:deviceA,nextSeq:1,confirmed:undefined,pending:[],legacyQueued:false,legacyAcknowledged:false};
+ let remote={revision:1,state:s},latest;
+ const api={read:async()=>{reads++;return {...remote,schema_version:1}},insert:async()=>{throw Error("unexpected")},update:async(rev,state)=>{writes++;remote={revision:rev+1,state};return rev+1}};
+ const c={userId:"account",api,local:async fn=>{local=fn(local);return local},isCurrent:()=>true,online:()=>true,onState:(state,status)=>latest={state,status},now:()=>now,setTimer:(cb,ms)=>{tasks.set(++nextTimer,{cb,due:now+ms});return nextTimer},clearTimer:id=>tasks.delete(id)};
+ const sync=createReadAloudCoordinator(c);
+ await sync.initialize({activeRaw:null,shelfRaw:null},emptySyncState());assert.equal(reads,1);assert.equal(writes,0);
+ for(let i=0;i<100;i++){now+=150;await sync.mutate({kind:"repeat",id,epoch:p.epoch});}
+ assert.equal(writes,0);assert.equal(reads,1);assert.equal(latest.state.passages[id].completed,5);assert.equal(tasks.size,1);
+ const due=[...tasks.values()][0].due;assert.ok(due<=1000+150+SYNC_MAX_DELAY);assert.ok(due<=now+SYNC_DELAY);
+ await sync.refresh(true);assert.equal(writes,1);assert.equal(reads,1);assert.equal(local.pending.length,0);
+ sync.close();const reopened=createReadAloudCoordinator(c);await reopened.refresh();assert.equal(reads,1);reopened.close();
+});
+
+test("pending save retains exact stale unsaved draft without replacing newer active; tombstone prevents stale resurrection",async()=>{
+ const {s,id,p}=await fresh();s.shelf=[];const [nextId,next]=await sample(2);const remote=applyIntent(s,{kind:"new",expected:observe(s),id:nextId,practice:next}).state;
+ assert.equal(remote.passages[id],undefined);
+ const save={kind:"save",id,epoch:p.epoch,practice:p,label:p.label,observedTombstone:null};
+ const merged=applyIntent(remote,save);assert.equal(merged.conflict,null);assert.equal(merged.state.active,nextId);assert.deepEqual(merged.state.passages[id],p);
+ remote.tombstones[id]=token(93);assert.ok(applyIntent(remote,save).conflict);
+});
+test("full shelf requires explicit exact removal; reviewed save does not evict another entry",async()=>{
+ const {s}=await fresh();
+ for(let n=2;n<=5;n++){const [id,p]=await sample(n);s.shelf.push(id);s.passages[id]=p;}
+ const [id,p]=await sample(6);s.active=id;s.passages[id]=p;
+ const pending=op(deviceA,1,{kind:"save",id,epoch:p.epoch,label:p.label,practice:p,observedTombstone:null});
+ assert.equal(reviewAction(s,pending,[],"cloud"),null);
+ const removed=s.shelf[2],resolution=reviewAction(s,pending,[removed],"cloud");
+ assert.ok(resolution);const merged=applyIntent(s,resolution);
+ assert.equal(merged.conflict,null);assert.equal(merged.state.shelf.length,5);assert.ok(merged.state.shelf.includes(id));assert.ok(!merged.state.shelf.includes(removed));
+ assert.ok(s.shelf.every(old=>old===removed||merged.state.shelf.includes(old)));
+ const newer=structuredClone(s);newer.passages[removed].completed=1;
+ assert.ok(applyIntent(newer,resolution).conflict);
+});
+test("different active draft is shown and can be explicitly reapplied or discarded to local review backup",async()=>{
+ const {s}=await fresh(),[id,p]=await sample(7);
+ const intent={kind:"new",expected:null,id,practice:p},pending=op(deviceA,1,intent);
+ assert.equal(conflictPassage(pending).passage.text,p.passage.text);
+ assert.ok(applyIntent(s,intent).conflict);
+ const resolution=reviewAction(s,pending,[],"local");assert.ok(resolution);
+ assert.equal(applyIntent(s,resolution).state.active,id);
+ const local={userId:"a",device:deviceA,nextSeq:2,confirmed:{revision:1,state:s},pending:[pending],legacyQueued:true,legacyAcknowledged:true};
+ const discarded=replaceBlockedIntent(local,pending,{kind:"discard"});
+ assert.equal(discarded.reviewBackups[0].intent.practice.passage.text,p.passage.text);
+ assert.equal(replaySyncIntents(s,discarded.pending).state.ackThrough[deviceA],1);
+});
+test("legacy competing active must be chosen explicitly; unrelated saved data remains",async()=>{
+ const {s}=await fresh(),[id,p]=await sample(8),legacy=emptySyncState();
+ legacy.active=id;legacy.passages[id]=p;
+ const pending=op(deviceA,1,{kind:"import",state:legacy});
+ assert.ok(applyIntent(s,pending.intent).conflict);
+ const useLocal=reviewAction(s,pending,[],"local"),useCloud=reviewAction(s,pending,[],"cloud");
+ assert.equal(applyIntent(s,useLocal).state.active,id);
+ assert.equal(applyIntent(s,useCloud).state.active,s.active);
+ assert.deepEqual(applyIntent(s,useLocal).state.shelf,s.shelf);
+});
