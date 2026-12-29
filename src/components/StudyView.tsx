@@ -3,6 +3,7 @@ import SourceStudy from "@/components/SourceStudy";
 import CardMetadataFilters from "@/components/CardMetadataFilters";
 import { availableSituationTags, cardMatchesMetadata, type CardType } from "@/lib/cardMetadata";
 import { usePathname } from "next/navigation";
+import { createStudyReadGate, STUDY_DECK_TTL_MS, STUDY_RETENTION_TTL_MS, studyDeckScope, studyDeckMarkerKey, readStudyDeckMarker, signalStudyDeckMutation, STUDY_DECK_MUTATION_EVENT, assertStudyReadCurrent, withStudyReadTimeout, readStudyPages, studyDeckSnapshotFresh, type StudyDeckFreshness } from "@/lib/studyReadGate";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useAuth } from "@/context/AuthContext";
 import Link from "next/link";
@@ -78,6 +79,7 @@ interface StudyCacheEntry {
   currentCard: FlashcardData | null;
 }
 let _studyCache: StudyCacheEntry | null = null;
+let _studyDeckFresh: StudyDeckFreshness | null = null;
 
 // _studyCache alone only makes re-mounting the component instant *within the same
 // browser/app session* — it's a plain module variable, so a cold app restart (the
@@ -105,12 +107,12 @@ function invalidateCardsTabSnapshot(userId: string) {
 const studyCardsKey = (userId: string) => `flashkado_study_cards_v3_${userId}`;
 const studyCurrentKey = (userId: string) => `flashkado_study_current_${userId}`;
 const reflexModeKey = (userId: string) => `flashkado_reflex_mode_${userId}`;
-let _studyCacheHydrationAttempted = false;
+let _studyCacheHydrationAttemptedFor: string | null = null;
 
 function getStudyCache(userId: string): StudyCacheEntry | null {
   if (_studyCache?.userId === userId) return _studyCache;
-  if (_studyCacheHydrationAttempted || typeof window === "undefined") return null;
-  _studyCacheHydrationAttempted = true;
+  if (_studyCacheHydrationAttemptedFor === userId || typeof window === "undefined") return null;
+  _studyCacheHydrationAttemptedFor = userId;
   try {
     const cardsRaw = localStorage.getItem(studyCardsKey(userId));
     if (!cardsRaw) return null;
@@ -291,7 +293,18 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   const [dataLoading, setDataLoading] = useState(!hasCachedData);
   const partialDeckLoadingRef = useRef(false);
   const [deckLoadError, setDeckLoadError] = useState(false);
-  const deckRequestRef = useRef(0);
+  const deckReadGate=useRef(createStudyReadGate());
+  const retentionReadGate=useRef(createStudyReadGate());
+  const studyAccountRef=useRef(user?.id??null);
+  studyAccountRef.current=user?.id??null;
+  const deckOwnerRef=useRef(cached?.userId??null);
+  const renderedDeckOwner=deckOwnerRef.current;
+  const lastStudyAccountRef=useRef(user?.id??null);
+  const deckScopeRef=useRef<string|null>(null);
+  deckScopeRef.current=user?.id&&defaultDeckId&&renderedDeckOwner===user.id?studyDeckScope(user.id,defaultDeckId):null;
+  const activeRef=useRef(active);activeRef.current=active;
+  const lastMarker=useRef({userId:"",value:""}); 
+  const refreshDeckRef=useRef<()=>void>(()=>{});
   const completeDeckRef = useRef(cached ? { userId: cached.userId, deckId: cached.deckId } : null);
   const [aiLoading, setAiLoading] = useState(false); // AI Syncing
   const [hasLoadedOnce, setHasLoadedOnce] = useState(hasCachedData);
@@ -299,12 +312,21 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // persisted full deck then, not only the currently selected card; otherwise
   // a cold PWA launch ignores its offline cache and waits for network requests.
   useEffect(() => {
+    const account=user?.id??null;
+    if(lastStudyAccountRef.current!==account){
+      lastStudyAccountRef.current=account;
+      deckReadGate.current.cancel();retentionReadGate.current.cancel();
+      completeDeckRef.current=null;deckOwnerRef.current=null;currentCardRef.current=null;
+      setDefaultDeckId(null);setCards([]);setCurrentCard(null);setIsFlipped(false);
+      setHasLoadedOnce(false);setDataLoading(!!account);
+    }
     if (!user?.id) return;
     const saved = getStudyCache(user.id);
     if (!saved?.deckId || !saved.cards.length) return;
     if (completeDeckRef.current?.userId === user.id &&
         completeDeckRef.current?.deckId === saved.deckId) return;
     completeDeckRef.current = { userId: user.id, deckId: saved.deckId };
+    deckOwnerRef.current=user.id;
     setDefaultDeckId(saved.deckId);
     setCards(saved.cards);
     setCurrentCard(saved.currentCard ?? getNextPriorityCard(saved.cards, "jp"));
@@ -380,16 +402,25 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // review) happened "today".
   const [masteredToday, setMasteredToday] = useState(0);
   const [reviewsToday, setReviewsToday] = useState(0);
-  const [returnRetention, setReturnRetention] = useState({ sevenPass: 0, sevenTotal: 0, thirtyPass: 0, thirtyTotal: 0 });
-  const refreshReturnRetention = useCallback(async () => {
-    if (!user) return;
-    const { data, error } = await supabase.rpc("get_study_retention");
-    if (error) { console.warn("Retention requires the Supabase review-history migration:", error.message); return; }
-    const row = data?.[0];
-    if (row) setReturnRetention({ sevenPass: Number(row.seven_pass) || 0, sevenTotal: Number(row.seven_total) || 0,
-      thirtyPass: Number(row.thirty_pass) || 0, thirtyTotal: Number(row.thirty_total) || 0 });
-  }, [user]);
-  useEffect(() => { void refreshReturnRetention(); }, [refreshReturnRetention]);
+  type RetentionResult={sevenPass:number;sevenTotal:number;thirtyPass:number;thirtyTotal:number};
+  const [retentionByAccount,setRetentionByAccount]=useState<{userId:string;value:RetentionResult}|null>(null);
+  const returnRetention=retentionByAccount?.userId===user?.id?retentionByAccount?.value:null;
+  const markRetentionDirty=useCallback((userId:string)=>retentionReadGate.current.invalidate(userId),[]);
+  const refreshReturnRetention=useCallback(async(force=false)=>{
+    if(!user?.id||!activeRef.current||!navigator.onLine)return;
+    const id=user.id,gate=retentionReadGate.current,ticket=gate.begin(id,STUDY_RETENTION_TTL_MS,force,true);
+    if(!ticket)return;
+    let success=false;
+    try{
+      const {data,error}=await withStudyReadTimeout(ticket.controller.signal,20000,signal=>supabase.rpc("get_study_retention").abortSignal(signal));
+      if(!gate.isCurrent(ticket)||studyAccountRef.current!==id||!activeRef.current)return;
+      if(error){console.warn("Return recall unavailable:",error.message);return;}
+      const row=data?.[0];
+      setRetentionByAccount({userId:id,value:{sevenPass:Number(row?.seven_pass)||0,sevenTotal:Number(row?.seven_total)||0,
+        thirtyPass:Number(row?.thirty_pass)||0,thirtyTotal:Number(row?.thirty_total)||0}});success=true;
+    }catch(error){if(gate.isCurrent(ticket))console.warn("Return recall unavailable:",error);}
+    finally{gate.finish(ticket,success);}
+  },[user?.id]);
   const [profileName, setProfileName] = useState<string | null>(null);
   const [profileAvatar, setProfileAvatar] = useState<string | null>(null);
   const [referralCode, setReferralCode] = useState<string | null>(null);
@@ -565,6 +596,14 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   }, [showHistoryModal, peekCardId]);
   const [showMiniFilters, setShowMiniFilters] = useState(false);
   const [showMobileInsights, setShowMobileInsights] = useState(false);
+  useEffect(()=>{
+    if(!active||!showMobileInsights||!user?.id)return;
+    void refreshReturnRetention(true);
+    const refresh=()=>{if(document.visibilityState==="visible"&&navigator.onLine)void refreshReturnRetention();};
+    const timer=window.setInterval(refresh,STUDY_RETENTION_TTL_MS);
+    document.addEventListener("visibilitychange",refresh);window.addEventListener("online",refresh);
+    return()=>{window.clearInterval(timer);document.removeEventListener("visibilitychange",refresh);window.removeEventListener("online",refresh);retentionReadGate.current.cancel(user.id);};
+  },[active,showMobileInsights,user?.id,refreshReturnRetention]);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [showHints, setShowHints] = useState(false);
   const [swipeFeedback, setSwipeFeedback] = useState<{
@@ -726,7 +765,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
       try {
         const deckRes = await deckPromise;
-        if (cancelled || controller.signal.aborted) return;
+        if (cancelled || controller.signal.aborted || studyAccountRef.current!==user.id) return;
         if (deckRes.error) {
           console.error("Study default deck lookup failed:", deckRes.error);
           if (!defaultDeckId) {
@@ -736,6 +775,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           return;
         }
         if (deckRes.data?.id) {
+          deckOwnerRef.current=user.id;
           setDefaultDeckId(deckRes.data.id);
           setHasOnboarded(prev => prev === null ? true : prev);
           setEnvironmentFailed(false);
@@ -994,6 +1034,12 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         flushScoreQueue(user.id),
         flushReviewQueue(user.id),
       ]);
+      if(reviews.flushed>0)markRetentionDirty(user.id);
+      if(scores.flushed>0){
+        invalidateDeckForAccount(user.id);
+        if(activeRef.current&&studyAccountRef.current===user.id)refreshDeckRef.current();
+      }
+      if(studyAccountRef.current!==user.id)return;
       setPendingSyncCount(scores.remaining + reviews.remaining);
       if (scores.flushed + reviews.flushed > 0) {
         setJustSyncedCount(scores.flushed + reviews.flushed);
@@ -1016,12 +1062,18 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       window.removeEventListener("offline", handleOffline);
       document.removeEventListener("visibilitychange", handleVisible);
     };
-  }, [user]);
+  }, [user?.id,markRetentionDirty]);
 
   // --- 4. Card Fetching (Triggers when Deck is ready) ---
-  const fetchInitialData = useCallback(async () => {
-    const requestId = ++deckRequestRef.current;
-    setDeckLoadError(false);
+  function invalidateDeckForAccount(userId:string){
+    const currentScope=deckScopeRef.current;
+    if(studyAccountRef.current===userId&&currentScope){
+      if(_studyDeckFresh?.scope===currentScope)_studyDeckFresh=null;
+      deckReadGate.current.invalidate(currentScope,true);
+    }
+  }
+  const fetchInitialData = useCallback(async (force=false) => {
+    if(user&&deckOwnerRef.current!==user.id&&defaultDeckId)return;
     if (!user || !defaultDeckId) {
       setDataLoading(false);
       // A genuinely deckless-but-onboarded account (deck creation failed during
@@ -1034,9 +1086,22 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       if (hasOnboarded === true) setHasLoadedOnce(true);
       return;
     }
-    // 🔥 FIX 1: Only show the "Syncing Deck" spinner if we have NO cards.
-    // If we already have cards, we fetch in the background silently.
-    const hasCompleteDeck = completeDeckRef.current?.userId === user.id && completeDeckRef.current?.deckId === defaultDeckId;
+    const userId=user.id,scope=studyDeckScope(userId,defaultDeckId),gate=deckReadGate.current;
+    if(deckScopeRef.current!==scope||!activeRef.current)return;
+    const marker=readStudyDeckMarker(userId);
+    if(lastMarker.current.userId!==userId||lastMarker.current.value!==marker){
+      gate.invalidate(scope,true);lastMarker.current={userId,value:marker};
+    }
+    const hasCompleteDeck = completeDeckRef.current?.userId === userId && completeDeckRef.current?.deckId === defaultDeckId;
+    if(!navigator.onLine&&hasCompleteDeck)return;
+    // Route remounts reuse the exact in-memory deck within the freshness window.
+    if(!force&&hasCompleteDeck&&studyDeckSnapshotFresh(_studyDeckFresh,scope,marker))return;
+    const ticket=gate.begin(scope,STUDY_DECK_TTL_MS,force);
+    if(!ticket)return;
+    const signal=ticket.controller.signal;
+    const stillLive=()=>gate.isCurrent(ticket)&&deckScopeRef.current===scope&&studyAccountRef.current===userId&&activeRef.current;
+    let success=false;
+    setDeckLoadError(false);
     if (!hasCompleteDeck) {
       partialDeckLoadingRef.current = true;
       setHasLoadedOnce(false);
@@ -1064,8 +1129,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     // together instead of awaiting the RPC first cuts a full sequential round trip
     // off the slowest part of Study's initial load.
     const PAGE_SIZE = 1000;
-    const fetchPageOnce = (from: number, size = PAGE_SIZE) =>
-      supabase
+    const fetchPage = async (from:number,size:number)=>{
+      const result=await withStudyReadTimeout(signal,20000,pageSignal=>supabase
         .from("master_cards")
         .select(
           `
@@ -1075,26 +1140,17 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         `,
         )
         .eq("deck_cards.deck_id", defaultDeckId)
-        .eq("user_scores.user_id", user?.id)
+        .eq("user_scores.user_id", userId)
         .order("id", { ascending: true })
-        .range(from, from + size - 1).abortSignal(AbortSignal.timeout(20000));
-
-    const fetchPage = async (from: number, size = PAGE_SIZE) => {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          const result = await fetchPageOnce(from, size);
-          if (!result.error) return result;
-          if (attempt >= 2) throw result.error;
-        } catch (error) {
-          if (attempt >= 2) throw error;
-        }
-        await new Promise(resolve => setTimeout(resolve, 500 * 2 ** attempt));
-      }
+        .range(from, from + size - 1).abortSignal(pageSignal));
+      if(result.error)throw result.error;
+      return result.data??[];
     };
-    const [firstRes, flaggedRes] = await Promise.all([
-      fetchPage(0),
-      supabase.rpc("get_pending_flagged_card_ids").abortSignal(AbortSignal.timeout(20000)),
+    const [allData, flaggedRes] = await Promise.all([
+      readStudyPages(fetchPage,signal,stillLive,PAGE_SIZE),
+      withStudyReadTimeout(signal,20000,flagSignal=>supabase.rpc("get_pending_flagged_card_ids").abortSignal(flagSignal)),
     ]);
+    assertStudyReadCurrent(signal,stillLive);
     if (flaggedRes.error) throw flaggedRes.error;
     const flaggedCardIds = new Set((flaggedRes.data ?? []).map((r: { card_id: string }) => r.card_id));
     const flatten = (rows: any[]) => {
@@ -1118,16 +1174,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         };
       });
     };
-    const allData = [...(firstRes.data ?? [])];
-    let pageLength = firstRes.data?.length ?? 0;
-    for (let from = pageLength; pageLength === PAGE_SIZE; ) {
-      const result = await fetchPage(from);
-      const page = result.data ?? [];
-      allData.push(...page);
-      pageLength = page.length;
-      from += pageLength;
-    }
-    if (requestId !== deckRequestRef.current) return;
+    assertStudyReadCurrent(signal,stillLive);
     {
       const flattened = flatten(allData);
       completeDeckRef.current = { userId: user.id, deckId: defaultDeckId };
@@ -1153,23 +1200,30 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         });
         _studyCache = { userId: user.id, cards: flattened, deckId: defaultDeckId, currentCard: currentCardRef.current };
       }
+      _studyDeckFresh={scope,marker,fetchedAt:Date.now()};
+      success=true;
     }
     } catch (e) {
       // Offline or a dropped connection mid-request — leave whatever cards are
       // already on screen (cache-restored or from a prior successful fetch) exactly
       // as they are rather than erroring out.
-      if (requestId !== deckRequestRef.current) return;
+      if (!stillLive()) return;
       console.error("fetchInitialData failed:", e);
       setDeckLoadError(true);
     } finally {
-      if (requestId === deckRequestRef.current) setDataLoading(false);
+      if(stillLive()){
+        gate.finish(ticket,success);
+        setDataLoading(false);
+      }else gate.finish(ticket,false);
     }
   }, [user?.id, defaultDeckId, hasOnboarded]);
+  refreshDeckRef.current=()=>void fetchInitialData();
 
   useEffect(() => {
     if (!active) return;
-    fetchInitialData();
-    return () => { deckRequestRef.current++; };
+    void fetchInitialData();
+    const scope=deckScopeRef.current;
+    return () => { if(scope)deckReadGate.current.cancel(scope); };
   }, [fetchInitialData, active]);
 
   // Pick up newly added/edited cards (new words, an admin correction, another
@@ -1181,17 +1235,25 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // yet, so this never interrupts an active review session.
   useEffect(() => {
     if (!active) return;
-    const handleOnline = () => fetchInitialData();
+    const handleOnline = () => void fetchInitialData();
     const handleVisible = () => {
-      if (document.visibilityState === "visible" && navigator.onLine) fetchInitialData();
+      if (document.visibilityState === "visible" && navigator.onLine) void fetchInitialData();
     };
+    const onMutation=(event:Event)=>{if((event as CustomEvent<{userId:string}>).detail?.userId===user?.id)void fetchInitialData();};
+    const onStorage=(event:StorageEvent)=>{if(user?.id&&event.key===studyDeckMarkerKey(user.id))void fetchInitialData();};
     window.addEventListener("online", handleOnline);
+    window.addEventListener("focus",handleVisible);
+    window.addEventListener(STUDY_DECK_MUTATION_EVENT,onMutation);
+    window.addEventListener("storage",onStorage);
     document.addEventListener("visibilitychange", handleVisible);
     return () => {
       window.removeEventListener("online", handleOnline);
+      window.removeEventListener("focus",handleVisible);
+      window.removeEventListener(STUDY_DECK_MUTATION_EVENT,onMutation);
+      window.removeEventListener("storage",onStorage);
       document.removeEventListener("visibilitychange", handleVisible);
     };
-  }, [fetchInitialData, active]);
+  }, [fetchInitialData, active,user?.id]);
 
   // When auth resolves, restore cached currentCard before fetchInitialData can pick a new one.
   useEffect(() => {
@@ -1206,13 +1268,13 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // Keep _studyCache.currentCard, currentCardRef, and the small localStorage entry in
   // sync on every change — cheap, so this can run on every single card reviewed.
   useEffect(() => {
-    if (currentCard) {
+    if (currentCard && renderedDeckOwner===user?.id) {
       currentCardRef.current = currentCard;
     }
-    if (_studyCache && _studyCache.userId === user?.id && currentCard) {
+    if (_studyCache && _studyCache.userId === user?.id && currentCard && renderedDeckOwner===user?.id) {
       _studyCache.currentCard = currentCard;
     }
-    if (user?.id && currentCard) {
+    if (user?.id && currentCard && renderedDeckOwner===user.id) {
       persistStudyCurrentCard(user.id, currentCard);
     }
   }, [currentCard, user?.id]);
@@ -1223,7 +1285,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // whole deck and only actually changes on a fresh fetch or a card edit, not on
   // every card reviewed.
   useEffect(() => {
-    if (user?.id && cards.length > 0 && !partialDeckLoadingRef.current && completeDeckRef.current?.userId === user.id && completeDeckRef.current?.deckId === defaultDeckId) {
+    if (user?.id && renderedDeckOwner===user.id && cards.length > 0 && !partialDeckLoadingRef.current && completeDeckRef.current?.userId === user.id && completeDeckRef.current?.deckId === defaultDeckId) {
       _studyCache = { userId: user.id, cards, deckId: defaultDeckId, currentCard };
       persistStudyCards(user.id, defaultDeckId, cards);
     }
@@ -1248,8 +1310,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     // Retry a newly appended batch rather than reconciling before the tenth
     // review reaches Supabase. The UI still waits for server confirmation.
     let pending = await flushReviewQueue(user.id);
+    if(pending.flushed>0)markRetentionDirty(user.id);
     for (let attempt = 0; attempt < 2 && pending.remaining > 0; attempt++) {
       pending = await flushReviewQueue(user.id);
+      if(pending.flushed>0)markRetentionDirty(user.id);
     }
     if (pending.remaining > 0) {
       console.warn("Daily streak pending review-event synchronization.");
@@ -1393,9 +1457,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         reviewStorageWarningShownRef.current = true;
         showAlert("Review history could not be saved to device storage. Free some browser storage and keep this tab open; streak syncing may be incomplete.", { title: "Study sync warning" });
       }
-      void flushReviewQueue(user.id).then(({ remaining }) => {
-        setPendingSyncCount(readScoreQueue(user.id).length + remaining);
-        if (remaining === 0) void refreshReturnRetention();
+      void flushReviewQueue(user.id).then(({ remaining,flushed }) => {
+        if(flushed>0)markRetentionDirty(user.id);
+        if(studyAccountRef.current===user.id)setPendingSyncCount(readScoreQueue(user.id).length + remaining);
       }).catch(error => console.warn("Review retry queued:", error));
 
       // Update the local history immediately; the queue is the durable backing
@@ -1596,7 +1660,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       // was added) made the app feel stuck on every grade. It's offline-safe
       // regardless of when it's called (queues itself on failure — see
       // offlineScoreQueue.ts), so there's nothing it needs to block the UI for.
-      invalidateCardsTabSnapshot(user.id);
+      invalidateDeckForAccount(user.id);
+    invalidateCardsTabSnapshot(user.id);
     upsertScoreOrQueue(user.id, {
         user_id: user.id,
         card_id: currentCard.id,
@@ -1621,7 +1686,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       inStatusFilter,
       showHints,
       reflexMode,
-      refreshReturnRetention,
+      markRetentionDirty,
       reviewsToday,
       masteredToday,
     ],
@@ -1811,6 +1876,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     // already advanced. Same reasoning as handleScore: offline-safe regardless
     // of when it's called, so it shouldn't block the swipe UI on a slow/
     // re-establishing connection (e.g. right after the app resumes from background).
+    invalidateDeckForAccount(user.id);
     invalidateCardsTabSnapshot(user.id);
     upsertScoreOrQueue(user.id, {
       user_id: user.id,
@@ -1852,6 +1918,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       if (demotedId && c.id === demotedId) return { ...c, is_priority: false, prioritized_at: null };
       return c;
     };
+    invalidateDeckForAccount(user.id);
     invalidateCardsTabSnapshot(user.id);
     setCards((prev) => prev.map(applyPatch));
     setCurrentCard((prev) => (prev ? applyPatch(prev) : prev));
@@ -1861,10 +1928,11 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // across users), but local state needs the same patch so re-opening it on this
   // card doesn't re-fetch, and so the fix carries over if the user flips back.
   const handleMnemonicGenerated = useCallback((cardId: string, mnemonic: FlashcardData["mnemonic"]) => {
+    if(user?.id)invalidateDeckForAccount(user.id);
     const applyPatch = (c: FlashcardData) => (c.id === cardId ? { ...c, mnemonic } : c);
     setCards((prev) => prev.map(applyPatch));
     setCurrentCard((prev) => (prev ? applyPatch(prev) : prev));
-  }, []);
+  }, [user?.id]);
 
   // Lazily fills te-form/transitivity/verb-type (verbs, and nouns — Jisho's own tags
   // decide whether a noun is actually suru-capable, since this app stores a suru-capable
@@ -1908,6 +1976,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         if (Object.keys(patch).length === 0) return;
         const { error } = await supabase.from("master_cards").update(patch).eq("id", cardId);
         if (error) { console.error("Error saving verb/adjective grammar info:", error); return; }
+        if(user?.id)invalidateDeckForAccount(user.id);
         const applyPatch = (c: FlashcardData) => (c.id === cardId ? { ...c, ...patch } : c);
         setCards((prev) => prev.map(applyPatch));
         setCurrentCard((prev) => (prev ? applyPatch(prev) : prev));
@@ -1969,6 +2038,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           .from("master_cards")
           .update(patch)
           .eq("id", currentCard.id);
+        if(user?.id)invalidateDeckForAccount(user.id);
         const updated = { ...currentCard, ...patch };
         setCurrentCard(updated);
         setCards((prev) =>
@@ -2237,9 +2307,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jlptFilterKey, posFilterKey, statusFilterKey, reviewWeek, cardTypeFilter, situationKey]);
 
+  if(user?.id&&lastStudyAccountRef.current!==user.id)return <LoadingScreen/>;
   // Show full-screen loading until the first deck fetch completes
   if (!hasLoadedOnce) {
-    if (deckLoadError) return <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4 px-6 text-center"><p className="font-bold text-slate-800">Unable to load your complete deck.</p><button className="rounded-xl bg-indigo-600 px-6 py-3 font-bold text-white" onClick={() => void fetchInitialData()}>Retry</button></div>;
+    if (deckLoadError) return <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4 px-6 text-center"><p className="font-bold text-slate-800">Unable to load your complete deck.</p><button className="rounded-xl bg-indigo-600 px-6 py-3 font-bold text-white" onClick={() => void fetchInitialData(true)}>Retry</button></div>;
     if (environmentFailed) return <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4 px-6 text-center"><p className="font-bold text-slate-800">Unable to load your cards.</p><p className="text-sm text-slate-500">{environmentError || "Unable to reach the profile or deck service. Please retry."}</p><button className="rounded-xl bg-indigo-600 px-6 py-3 font-bold text-white" onClick={() => setEnvironmentAttempt(n => n + 1)}>Retry</button></div>;
     return <LoadingScreen />;
   }
@@ -2909,8 +2980,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                 <p>Weak cards (&lt;50% after 3+ attempts): {retentionSnapshot.weak}</p>
                 <p>Reviewed cards: {retentionSnapshot.reviewed}</p>
                 <p>Last reviewed 7+ days ago: {retentionSnapshot.olderThanWeek}</p>
-                <p>7+ day return recall: {returnRetention.sevenTotal ? `${Math.round(returnRetention.sevenPass / returnRetention.sevenTotal * 100)}% (${returnRetention.sevenTotal} reviews)` : "Not measured yet"}</p>
-                <p>30+ day return recall: {returnRetention.thirtyTotal ? `${Math.round(returnRetention.thirtyPass / returnRetention.thirtyTotal * 100)}% (${returnRetention.thirtyTotal} reviews)` : "Not measured yet"}</p>
+                <p>7+ day return recall: {!returnRetention ? "Checking / unavailable" : returnRetention.sevenTotal ? `${Math.round(returnRetention.sevenPass / returnRetention.sevenTotal * 100)}% (${returnRetention.sevenTotal} reviews)` : "Not measured yet"}</p>
+                <p>30+ day return recall: {!returnRetention ? "Checking / unavailable" : returnRetention.thirtyTotal ? `${Math.round(returnRetention.thirtyPass / returnRetention.thirtyTotal * 100)}% (${returnRetention.thirtyTotal} reviews)` : "Not measured yet"}</p>
                 <p className="text-slate-400">Return recall measures reviews of the same word at least 7 or 30 days apart. Earlier study history does not count toward these new measurements.</p>
               </div>
             </div>
@@ -3468,7 +3539,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           blocklist={blocklist}
           open={isQuickAddOpen}
           onClose={() => setIsQuickAddOpen(false)}
-          onAdded={fetchInitialData}
+          onAdded={()=>{signalStudyDeckMutation(user.id);void fetchInitialData(true);}}
           onQueueCountChange={setPendingWordCount}
         />
       )}

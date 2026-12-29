@@ -8,6 +8,7 @@ import { authedFetch } from "@/lib/authedFetch";
 import { supabase, createScopedReadClient } from "@/lib/supabase";
 import { settleBeforeAbort } from "@/lib/cardsCriticalRead";
 import { createCardsRequestGate, appendUniqueCards } from "@/lib/cardsRequests";
+import { signalStudyDeckMutation } from "@/lib/studyReadGate";
 import { useAuth } from "@/context/AuthContext";
 import { normalizeDisplayName } from "@/lib/profileName";
 import { readDeckHeader, saveDeckHeader, clearDeckHeader } from "@/lib/deckHeader";
@@ -716,6 +717,7 @@ function StatsContent() {
 
   const refreshAfterDeckMutation = () => {
     if (user) {
+      signalStudyDeckMutation(user.id);
       if (_statsCardsCache?.userId === user.id) _statsCardsCache = null;
       try { localStorage.removeItem(cardsCacheKey(user.id)); } catch {}
     }
@@ -807,6 +809,7 @@ function StatsContent() {
       .update({ is_priority: turningOn, prioritized_at })
       .eq("user_id", user.id).eq("card_id", card.id);
 
+    signalStudyDeckMutation(user.id);
     setCards((prev) => prev.map((c) => {
       if (c.id === card.id) return { ...c, is_priority: turningOn, prioritized_at };
       if (demotedId && c.id === demotedId) return { ...c, is_priority: false, prioritized_at: null };
@@ -869,6 +872,7 @@ function StatsContent() {
       }
       const mnemonic: KanjiMnemonic = { entries: data.entries, origin: data.origin };
       await supabase.from("master_cards").update({ mnemonic }).eq("id", card.id);
+      if(user?.id)signalStudyDeckMutation(user.id);
       setCards((prev) => prev.map((c) => (c.id === card.id ? { ...c, mnemonic } : c)));
       setMnemonicCard((prev) => (prev && prev.id === card.id ? { ...prev, mnemonic } : prev));
     } catch {
@@ -2737,6 +2741,7 @@ function StatsContent() {
                   _statsCardsCache = null;
                   try { localStorage.removeItem(cardsCacheKey(user.id)); } catch {}
                 }
+                signalStudyDeckMutation(user.id);
                 try { localStorage.removeItem(`flashkado_study_cards_v3_${user.id}`); } catch {}
               }
             }} />
