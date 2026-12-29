@@ -1,7 +1,8 @@
 import { replaySyncIntents, type PendingIntent, type SyncIntent, type SyncState } from "./readAloudSyncState";
+import type { LegacyBackup } from "./readAloudSyncLegacy";
 import type { SyncRow } from "./readAloudSyncTransport";
 
-export type Outbox={userId:string;device:string;nextSeq:number;confirmed:SyncRow|null|undefined;pending:PendingIntent[];legacyQueued:boolean;legacyAcknowledged:boolean};
+export type Outbox={userId:string;device:string;nextSeq:number;confirmed:SyncRow|null|undefined;pending:PendingIntent[];legacyQueued:boolean;legacyAcknowledged:boolean;legacyBackup?:LegacyBackup;lastReadAt?:number};
 const DB="flashkado-read-aloud-sync-v1",STORE="accounts";
 const init=(userId:string):Outbox=>({userId,device:crypto.randomUUID(),nextSeq:1,confirmed:undefined,pending:[],legacyQueued:false,legacyAcknowledged:false});
 function openOutbox():Promise<IDBDatabase>{
@@ -54,4 +55,10 @@ export function acknowledgeOutbox(current:Outbox,row:SyncRow|null):Outbox{
 }
 export function optimisticSyncView(current:Outbox,empty:SyncState){
   return replaySyncIntents(current.confirmed?.state??empty,current.pending);
+}
+
+export function replaceBlockedIntent(current:Outbox,expected:PendingIntent,replacement:SyncIntent):Outbox{
+  const first=current.pending[0],ack=current.confirmed?.state.ackThrough[current.device]??0;
+  if(!first||first.device!==current.device||first.seq!==ack+1||JSON.stringify(first)!==JSON.stringify(expected))throw Error("Pending change no longer matches; review latest");
+  return {...current,pending:[{...first,intent:replacement},...current.pending.slice(1)]};
 }

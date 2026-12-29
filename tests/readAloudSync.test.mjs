@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {emptySyncState,passageId,parseSyncState,observe,replaySyncIntents,applyIntent,syncBytes} from "../src/lib/readAloudSyncState.ts";
 import {flushReadAloudIntents} from "../src/lib/readAloudSyncTransport.ts";
 import {appendIntent,acknowledgeOutbox} from "../src/lib/readAloudSyncOutbox.ts";
+import {createReadAloudCoordinator,SYNC_DELAY,SYNC_MAX_DELAY} from "../src/lib/readAloudSyncCoordinator.ts";
+import {legacyToSyncState} from "../src/lib/readAloudSyncLegacy.ts";
 const token=n=>"12345678-1234-1234-1234-"+String(n).padStart(12,"0");
 const deviceA=token(1),deviceB=token(2);
 const op=(device,seq,intent)=>({device,seq,intent});
@@ -87,4 +89,27 @@ test("malformed remote and unresolved conflict never write over cloud",async()=>
  await assert.rejects(flushReadAloudIntents(api,undefined,[op(deviceA,1,r)],()=>true),/Malformed cloud/);
  const result=await flushReadAloudIntents(api,{revision:1,state:s},[op(deviceA,2,r)],()=>true);
  assert.ok(result.conflict);assert.equal(result.accepted,0);assert.equal(writes,0);
+});
+
+test("legacy import retains exact passage, progress and source keys; malformed legacy is not reset",async()=>{
+ const {s,id,p}=await fresh();
+ const {epoch,label,...fields}=p;fields.completed=2;
+ const activeRaw=JSON.stringify({version:1,...fields}),shelfRaw=JSON.stringify({version:1,entries:[{session:{version:1,...fields},label,lastPracticed:3}]});
+ const legacy=await legacyToSyncState({activeRaw,shelfRaw});
+ assert.equal(legacy.active,id);assert.equal(legacy.passages[id].completed,2);
+ await assert.rejects(legacyToSyncState({activeRaw:"broken",shelfRaw}),/unreadable/);
+});
+test("coordinator batches 100 local taps without per-tap reads/writes, max delay and fresh reopen TTL",async()=>{
+ const {s,id,p}=await fresh();let now=1000,reads=0,writes=0,tasks=new Map(),nextTimer=0;
+ let local={userId:"account",device:deviceA,nextSeq:1,confirmed:undefined,pending:[],legacyQueued:false,legacyAcknowledged:false};
+ let remote={revision:1,state:s},latest;
+ const api={read:async()=>{reads++;return {...remote,schema_version:1}},insert:async()=>{throw Error("unexpected")},update:async(rev,state)=>{writes++;remote={revision:rev+1,state};return rev+1}};
+ const c={userId:"account",api,local:async fn=>{local=fn(local);return local},isCurrent:()=>true,online:()=>true,onState:(state,status)=>latest={state,status},now:()=>now,setTimer:(cb,ms)=>{tasks.set(++nextTimer,{cb,due:now+ms});return nextTimer},clearTimer:id=>tasks.delete(id)};
+ const sync=createReadAloudCoordinator(c);
+ await sync.initialize({activeRaw:null,shelfRaw:null},emptySyncState());assert.equal(reads,1);assert.equal(writes,0);
+ for(let i=0;i<100;i++){now+=150;await sync.mutate({kind:"repeat",id,epoch:p.epoch});}
+ assert.equal(writes,0);assert.equal(reads,1);assert.equal(latest.state.passages[id].completed,5);assert.equal(tasks.size,1);
+ const due=[...tasks.values()][0].due;assert.ok(due<=1000+150+SYNC_MAX_DELAY);assert.ok(due<=now+SYNC_DELAY);
+ await sync.refresh(true);assert.equal(writes,1);assert.equal(reads,1);assert.equal(local.pending.length,0);
+ sync.close();const reopened=createReadAloudCoordinator(c);await reopened.refresh();assert.equal(reads,1);reopened.close();
 });

@@ -14,7 +14,8 @@ export type SyncIntent=
   | {kind:"stop";expected:Observed}
   | {kind:"new";expected:Observed|null;id:string;practice:Practice}
   | {kind:"restart";observed:Observed;nextEpoch:string}
-  | {kind:"import";state:SyncState};
+  | {kind:"import";state:SyncState}
+  | {kind:"discard"};
 export type PendingIntent={device:string;seq:number;intent:SyncIntent};
 export const emptySyncState=():SyncState=>({version:1,active:null,shelf:[],passages:{},tombstones:{},ackThrough:{}});
 const obj=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==="object"&&!Array.isArray(v);
@@ -28,7 +29,7 @@ export async function passageId(passage:ReadAloudSession["passage"]):Promise<str
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(canonical.passage)))),x=>x.toString(16).padStart(2,"0")).join("");
 }
 function validatePractice(value:unknown):Practice|null{
-  if(!obj(value)||!tokenOk(value.epoch)||typeof value.label!=="string"||!value.label.trim()||value.label.length>160)return null;
+  if(!obj(value)||Object.keys(value).some(k=>!["epoch","level","minutes","target","completed","understood","passage","label"].includes(k))||!tokenOk(value.epoch)||typeof value.label!=="string"||!value.label.trim()||value.label.length>160)return null;
   const session=parseReadAloudSession(JSON.stringify({version:1,level:value.level,minutes:value.minutes,target:value.target,completed:value.completed,understood:value.understood,passage:value.passage}));
   if(!session)return null;
   const {version:_,...fields}=session;
@@ -38,7 +39,7 @@ function validatePractice(value:unknown):Practice|null{
 // content remain an error rather than a reason to initialize/overwrite.
 export async function parseSyncState(value:unknown):Promise<SyncState|null>{
   try{
-    if(!obj(value)||value.version!==1||syncBytes(value)>READ_ALOUD_SYNC_MAX_BYTES||!Array.isArray(value.shelf)||value.shelf.length>5||!obj(value.passages)||!obj(value.tombstones)||!obj(value.ackThrough))return null;
+    if(!obj(value)||Object.keys(value).some(k=>!["version","active","shelf","passages","tombstones","ackThrough"].includes(k))||value.version!==1||syncBytes(value)>READ_ALOUD_SYNC_MAX_BYTES||!Array.isArray(value.shelf)||value.shelf.length>5||!obj(value.passages)||!obj(value.tombstones)||!obj(value.ackThrough))return null;
     if(value.active!==null&&!idOk(value.active))return null;
     if(!value.shelf.every(idOk)||new Set(value.shelf).size!==value.shelf.length)return null;
     const ids=new Set([...value.shelf,...(value.active?[value.active]:[])]);
@@ -69,6 +70,7 @@ export function applyIntent(current:SyncState,intent:SyncIntent):{state:SyncStat
   const sameEpoch=(id:string,epoch:string)=>s.passages[id]?.epoch===epoch;
   const activate=(id:string|null)=>{s.active=id;prune(s);};
   switch(intent.kind){
+    case "discard":break;
     case "repeat":case "understood":case "target":{
       if(!sameEpoch(intent.id,intent.epoch))return conflict("Practice changed or was removed");
       const p=s.passages[intent.id];
