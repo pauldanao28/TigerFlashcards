@@ -2,6 +2,7 @@
 import { useCallback, useRef, useState } from "react";
 import { authedFetch } from "@/lib/authedFetch";
 import { supabase } from "@/lib/supabase";
+import {signalExplainedLinesMutation} from "@/lib/activityReads";
 import type { LineExplanation } from "@/lib/types";
 
 export type { LineExplanation };
@@ -49,7 +50,7 @@ export function useLineExplain(userId?: string) {
           target_source: opts.source,
           target_line: text,
           target_title: opts.sourceTitle ?? null,
-        }).then(({ error }) => { if (error) console.error("Error recording explained line:", error); });
+        }).then(({ error }) => { if (error) console.error("Error recording explained line:", error); else signalExplainedLinesMutation(userId); });
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : "Couldn't explain this line";
