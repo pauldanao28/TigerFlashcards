@@ -113,7 +113,6 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
   const [defaultDeckId, setDefaultDeckId] = useState<string | null>(null);
   const { lookup, openLookup, setEditWord, closeLookup } = useWordLookup(userId);
   const [backConfirm, setBackConfirm] = useState(false);
-  const routineTouch=useRoutinePractice(userId,productionMode?"speaking":"reading",phase==="quiz"&&quizCards.length>0&&!starting&&!feedbackLoading&&!error&&!feedbackError&&!lookup&&!backConfirm,productionMode?"long":"interactive");
   const [skillScore, setSkillScore] = useState<{ from: number; to: number } | null>(null);
   const [animatedScore, setAnimatedScore] = useState(0);
   const [animatedPct, setAnimatedPct] = useState(0);
@@ -168,6 +167,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
   const [batchAdding, setBatchAdding] = useState(false);
   const [addedSummary, setAddedSummary] = useState<any[]>([]);
   const [showSummary, setShowSummary] = useState(false);
+  const {touch:routineTouch,control:routineControl}=useRoutinePractice(userId,productionMode&&translationDirection==="en-ja"?"speaking":"reading",phase==="quiz"&&quizCards.length>0&&!starting&&!feedbackLoading&&!error&&!feedbackError&&!lookup&&!backConfirm&&!showList&&!showSummary&&!batchAdding,productionMode?"long":"interactive");
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const WORD_LIST_KEY = `flashkado-word-list-${userId}`;
 
@@ -555,6 +555,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
         </div>
       </div>
 
+      {routineControl}
       {/* Intro */}
       {phase === "intro" && !error && (
         <div className="flex-1 flex flex-col items-center justify-center px-6 py-8 max-w-lg mx-auto w-full text-center gap-5">

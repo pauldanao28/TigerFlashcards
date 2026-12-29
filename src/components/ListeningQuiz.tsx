@@ -100,12 +100,13 @@ export default function ListeningQuiz({ userId, isAdmin = false, onClose }: List
   const [listeningGuess, setListeningGuess] = useState("");
   const [listeningRecallMode, setListeningRecallMode] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [mediaPlaying,setMediaPlaying]=useState(false);
+  const playbackAttempt=useRef(0);
   const [results, setResults] = useState<{ q: ListeningQuestion; gotIt: boolean }[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [defaultDeckId, setDefaultDeckId] = useState<string | null>(null);
   const { lookup, openLookup, setEditWord, closeLookup } = useWordLookup(userId);
   const [backConfirm, setBackConfirm] = useState(false);
-  const routineTouch=useRoutinePractice(userId,"listening",phase==="quiz"&&questions.length>0&&!starting&&!error&&!isPlaying&&!backConfirm&&!lookup);
   const [skillScore, setSkillScore] = useState<{ from: number; to: number } | null>(null);
   const [animatedScore, setAnimatedScore] = useState(0);
   const [animatedPct, setAnimatedPct] = useState(0);
@@ -161,6 +162,10 @@ export default function ListeningQuiz({ userId, isAdmin = false, onClose }: List
   const [batchAdding, setBatchAdding] = useState(false);
   const [addedSummary, setAddedSummary] = useState<any[]>([]);
   const [showSummary, setShowSummary] = useState(false);
+  const blockedPractice=phase!=="quiz"||starting||!!error||backConfirm||!!lookup||showList||showSummary||batchAdding;
+  const {touch:routineTouch,control:routineControl}=useRoutinePractice(userId,"listening",!blockedPractice&&questions.length>0&&(!isPlaying||mediaPlaying),mediaPlaying?"playback":"interactive","",mediaPlaying);
+  useEffect(()=>{if(blockedPractice){playbackAttempt.current++;stopTTS();setMediaPlaying(false);setIsPlaying(false);}},[blockedPractice]);
+  useEffect(()=>{const hidden=()=>{if(document.hidden){playbackAttempt.current++;stopTTS();setMediaPlaying(false);setIsPlaying(false);}};document.addEventListener("visibilitychange",hidden);return()=>{document.removeEventListener("visibilitychange",hidden);playbackAttempt.current++;};},[]);
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const WORD_LIST_KEY = `flashkado-word-list-${userId}`;
 
@@ -365,8 +370,9 @@ export default function ListeningQuiz({ userId, isAdmin = false, onClose }: List
   const handlePlay = useCallback(() => {
     const q = questions[currentIdx];
     if (!q) return;
-    setIsPlaying(true);
-    playTTS(toSpeechText(q.sentence_jp), "ja-JP", { onEnd: () => setIsPlaying(false) });
+    const attempt=++playbackAttempt.current;
+    setMediaPlaying(false);setIsPlaying(true);
+    void playTTS(toSpeechText(q.sentence_jp),"ja-JP",{onPlaybackState:playing=>{if(playbackAttempt.current===attempt)setMediaPlaying(playing);},onEnd:()=>{if(playbackAttempt.current===attempt){setMediaPlaying(false);setIsPlaying(false);}}});
   }, [questions, currentIdx]);
 
   const handleRate = (gotIt: boolean) => {
@@ -450,6 +456,7 @@ export default function ListeningQuiz({ userId, isAdmin = false, onClose }: List
         </div>
       </div>
 
+      {routineControl}
       {/* Intro */}
       {phase === "intro" && !error && (
         <div className="flex-1 flex flex-col items-center justify-center px-6 py-8 max-w-lg mx-auto w-full text-center gap-5">

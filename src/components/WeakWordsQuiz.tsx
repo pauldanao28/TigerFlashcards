@@ -149,7 +149,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
   const [mnemonicCard, setMnemonicCard] = useState<QuizCard | null>(null);
   const [mnemonicLoading, setMnemonicLoading] = useState(false);
   const [mnemonicError, setMnemonicError] = useState<string | null>(null);
-  const routineTouch=useRoutinePractice(userId,"vocabulary",phase==="quiz"&&quizCards.length>0&&!starting&&!error&&!backConfirm&&!lookup&&!mnemonicCard&&!mnemonicLoading);
+  const {touch:routineTouch,control:routineControl}=useRoutinePractice(userId,"vocabulary",phase==="quiz"&&quizCards.length>0&&!starting&&!error&&!backConfirm&&!lookup&&!mnemonicCard&&!mnemonicLoading);
   const handleMnemonic = async (card: QuizCard) => {
     setMnemonicCard(card);
     if (card.mnemonic || mnemonicLoading) return;
@@ -426,6 +426,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
         <div className="w-[60px]" />
       </div>
 
+      {routineControl}
       {/* Intro */}
       {phase === "intro" && (
         <div className="flex-1 flex flex-col items-center justify-center px-6 py-8 max-w-lg mx-auto w-full text-center gap-5">

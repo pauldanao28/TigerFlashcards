@@ -89,8 +89,9 @@ function ContextLane({ userId, cardId, level }: { userId: string; cardId: string
 
   const context = contexts[index];
   const count = batchSize(contexts.length);
-  useRoutinePractice(userId,"speaking",!!context&&!busy&&!error,"long",cardId+":"+index);
+  const {control:routineControl}=useRoutinePractice(userId,"speaking",!!context&&!busy&&!error,"long",cardId);
   return <div className="space-y-3 text-sm text-slate-700 dark:text-slate-100">
+    {routineControl}
     {busy && <p role="status" className="text-xs text-indigo-600 dark:text-indigo-300">{loaded ? "Preparing new practice…" : "Loading saved practice…"}</p>}
     {notice && <p role="status" className="text-xs text-indigo-600 dark:text-indigo-300">{notice}</p>}
     {error && <div role="alert" className="space-y-2">

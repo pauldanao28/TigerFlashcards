@@ -193,7 +193,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
 
   // Back confirm
   const [backConfirm, setBackConfirm] = useState(false);
-  const routineTouch=useRoutinePractice(userId,"grammar",phase==="quiz"&&questions.length>0&&!starting&&!error&&!backConfirm&&!lookup);
+  const {touch:routineTouch,control:routineControl}=useRoutinePractice(userId,"grammar",phase==="quiz"&&questions.length>0&&!starting&&!error&&!backConfirm&&!lookup&&!showList&&!showSummary&&!batchAdding);
 
   useEffect(() => {
     supabase.from("decks").select("id").eq("user_id", userId).eq("is_default", true).single()
@@ -454,6 +454,7 @@ export default function GrammarQuiz({ userId, onClose }: GrammarQuizProps) {
         </div>
       </div>
 
+      {routineControl}
       {/* Intro */}
       {phase === "intro" && (
         <div className="flex-1 flex flex-col items-center justify-center px-6 py-8 max-w-lg mx-auto w-full text-center gap-5">

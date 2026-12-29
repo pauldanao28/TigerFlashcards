@@ -84,7 +84,6 @@ export default function ReaderView({ userId, onClose }: { userId: string; onClos
 
   // ── Tap a word → shared lookup sheet (Jisho + deck status), same as the quizzes ──
   const { lookup, openLookup, setEditWord, closeLookup } = useWordLookup(userId);
-  useRoutinePractice(userId,"reading",phase==="reading"&&!!passage&&!generating&&!asking&&!error&&!lookup,"long",passage);
   const handleWordTap = (word: string, e: React.MouseEvent | React.TouchEvent, reading = "") => openLookup(word, reading, e);
 
   useEffect(() => {
@@ -297,6 +296,7 @@ export default function ReaderView({ userId, onClose }: { userId: string; onClos
 
   // ── Explain this sentence (AI) — `pos` indexes speakable sentences; ‹ › step through them ──
   const { explain, openExplain, closeExplain } = useLineExplain(userId);
+  const {control:routineControl}=useRoutinePractice(userId,"reading",phase==="reading"&&!!passage&&!generating&&!asking&&!error&&!lookup&&!explain&&!reviewMaterialId,"long",passage);
   const explainSentence = (pos: number) => {
     const i = speakable[pos];
     if (i === undefined) return;
@@ -355,6 +355,7 @@ export default function ReaderView({ userId, onClose }: { userId: string; onClos
         </div>
       </div>
 
+      {routineControl}
       {/* INPUT PHASE */}
       {phase === "input" && (
         <div className="flex-1 overflow-y-auto px-5 py-6 max-w-xl mx-auto w-full">

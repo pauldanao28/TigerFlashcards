@@ -58,3 +58,15 @@ test("unreliable elapsed and forward clock jump never create intervals",()=>{
   assert.equal(sampleRoutine(run,{mono:10000,wall:wall+10000},true).interval,undefined);
   assert.equal(sampleRoutine(run,{mono:1000,wall:wall+1000},false).interval,undefined);
 });
+
+test("playback focus resume only for current actual media, manual pause persists across claim change, cap requires explicit resume",()=>{
+  const h=harness(),t=h.tracker;t.setAccount("a");
+  let release=t.register({account:"a",token:"listening",skill:"listening",mode:"playback",autoPlayback:true});
+  t.start("listening",true);h.advance(3);h.hide();h.gap(10000);h.show();t.resumePlayback();h.advance(2);
+  assert.equal(t.getSnapshot().totals.listening,5000);
+  t.manualStop();release();release=t.register({account:"a",token:"listening",skill:"listening",mode:"interactive"});
+  t.touch("listening","a");h.advance(5);assert.equal(t.getSnapshot().totals.listening,5000);
+  release();release=t.register({account:"a",token:"listening",skill:"listening",mode:"playback",autoPlayback:true});t.resumePlayback();h.advance(2);assert.equal(t.getSnapshot().totals.listening,5000);
+  t.start("listening");h.advance(900);assert.equal(t.getSnapshot().active,null);t.resumePlayback();h.advance(4);assert.equal(t.getSnapshot().totals.listening,905000);
+  t.start("listening");h.advance(1);assert.equal(t.getSnapshot().totals.listening,906000);release();
+});

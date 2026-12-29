@@ -97,7 +97,6 @@ export default function WatchView({ userId, onClose }: { userId: string; onClose
 
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [playing, setPlaying] = useState(false);
-  useRoutinePractice(userId,"listening",phase==="watching"&&playing&&lines.length>0&&tab==="captions"&&!playerError,"playback",videoId??"",true);
   const [currentTime, setCurrentTime] = useState(0);
 
   const playerHostRef = useRef<HTMLDivElement>(null);
@@ -484,6 +483,7 @@ export default function WatchView({ userId, onClose }: { userId: string; onClose
 
   // ── Explain this line (AI) — pauses the video; ‹ › in the sheet step through lines ──
   const { explain, openExplain, closeExplain } = useLineExplain(userId);
+  const {control:routineControl}=useRoutinePractice(userId,"listening",phase==="watching"&&playing&&lines.length>0&&tab==="captions"&&!playerError&&!lookup&&!explain&&!reviewMaterialId,"playback",videoId??"",true);
   const explainLine = (i: number) => {
     if (!lines[i]) return;
     playerRef.current?.pauseVideo();
@@ -590,6 +590,7 @@ export default function WatchView({ userId, onClose }: { userId: string; onClose
         </div>
       </div>
 
+      {routineControl}
       {/* INPUT PHASE */}
       {phase === "input" && (
         <div className="flex-1 overflow-y-auto px-5 py-6 max-w-xl mx-auto w-full">

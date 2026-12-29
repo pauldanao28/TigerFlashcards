@@ -52,7 +52,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const activeEpoch=activeId?view.state.passages[activeId]?.epoch:null;
   const identity=activeId&&activeEpoch?JSON.stringify([userId,activeId,activeEpoch]):null;
   const shadowActive=!!(ready&&session?.understood&&identity&&shadowIdentity===identity);
-  useRoutinePractice(userId,session?.understood?"speaking":"reading",!!(ready&&session&&!shadowActive&&!showShelf&&!generating&&!resolving&&!error&&!generatedRecovery),"long",identity??"");
+  const {control:routineControl}=useRoutinePractice(userId,session?.understood?"speaking":"reading",!!(ready&&session&&!shadowActive&&!showShelf&&!generating&&!resolving&&!error&&!generatedRecovery),"long",identity??"");
   useEffect(()=>{
     if(shadowIdentity&&!shadowActive&&shadowGate.leave(shadowIdentity)){restoreLauncher.current=true;setShadowIdentity(null);}
   },[shadowIdentity,shadowActive,shadowGate]);
@@ -201,6 +201,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
         <div><p className="text-xs font-black text-indigo-600">音読練習</p><h2 className="text-2xl font-black text-slate-900">Read Aloud</h2></div>
         <button ref={closeRef} type="button" onClick={()=>void close()} disabled={generating} aria-label="Close reading drill" className="rounded-xl border bg-white p-3 disabled:opacity-50"><X size={20}/></button>
       </header>
+      {routineControl}
       <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border bg-white px-3 py-2 text-xs">
         <span role="status" className={view.status==="error"||view.status==="review"?"text-amber-700":"text-slate-600"}>{!view.ready&&view.status!=="error"?"Opening saved practice…":labels[view.status]}</span>
         {(view.status==="error"||view.status==="offline"||view.pending.length>0)&&<button type="button" onClick={sync.retry} className="font-bold text-indigo-700">Retry sync</button>}
