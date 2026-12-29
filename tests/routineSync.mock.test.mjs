@@ -35,3 +35,18 @@ test("existing cloud plan and legacy local conflict requires explicit choice; no
  await c.resolveSettings("local");h.now(60000);await c.refresh(false,false);assert.equal(h.counts().settingsWrites,1);assert.equal(h.state().confirmed.minutes.reading,5);
  assert.equal(h.state().pending,null);h.revoke();await c.refresh(true,true);assert.equal(h.counts().settingsWrites,1);
 });
+
+ test("delayed Save8 then explicit Save5 survives old CAS ACK and next refresh",async()=>{
+ const h=harness(),c=h.coordinator;h.remoteSettings({revision:1,minutes:plan});await c.refresh(true,true);
+ await c.saveSettings({...plan,reading:8});
+ const write=h.api.writeSettings;let release,started;const gate=new Promise(r=>release=r),begin=new Promise(r=>started=r);
+ h.api.writeSettings=async(expected,minutes)=>{started();await gate;return write(expected,minutes);};
+ const old=c.refresh(true,false);await begin;await c.saveSettings(plan);
+ assert.equal(h.state().pending.minutes.reading,5);
+ await h.local.settings(r=>observeRoutineSettings(r,{revision:1,minutes:plan},base));
+ assert.equal(h.state().pending.minutes.reading,5,"base read does not erase revert");
+ release();await old;assert.equal(h.state().confirmed.minutes.reading,8);assert.equal(h.state().pending.minutes.reading,5);
+ assert.equal(h.state().pending.baseRevision,2);assert.equal(h.state().conflict,false);
+ h.api.writeSettings=write;await c.refresh(true,false);assert.equal(h.state().confirmed.minutes.reading,5);
+ assert.equal(h.state().confirmed.revision,3);assert.equal(h.state().pending,null);assert.equal(h.counts().settingsWrites,2);
+ });

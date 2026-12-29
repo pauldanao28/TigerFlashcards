@@ -44,7 +44,9 @@ export function observeRoutineDay(record:DayRecord,remote:RemoteDay|null,now:num
   return {...record,confirmed:remote,checkedAt:now,pending};
 }
 export function queueRoutineSettings(record:SettingsRecord,minutes:RoutineMinutes,id:string):SettingsRecord{
-  if(record.confirmed&&equalMinutes(record.confirmed.minutes,minutes))return {...record,pending:null,conflict:false};
+  // Even a Save equal to the last confirmed plan is a new intent if an older
+  // intent is pending: its CAS may already be in flight on this or another tab.
+  if(!record.pending&&record.confirmed&&equalMinutes(record.confirmed.minutes,minutes))return record;
   const baseRevision=record.checkedAt?record.confirmed?.revision??null:undefined;
   return {...record,pending:{id,baseRevision,minutes},conflict:false};
 }
@@ -53,7 +55,9 @@ export function observeRoutineSettings(record:SettingsRecord,remote:SettingsRemo
   if(!remote&&record.confirmed)return record;
   const pending=record.pending;
   if(!pending)return {...record,confirmed:remote,checkedAt:now,conflict:false};
-  if(remote&&equalMinutes(remote.minutes,pending.minutes))return {...record,confirmed:remote,checkedAt:now,pending:null,conflict:false};
+  // Reading the still-current base cannot acknowledge an explicit revert while
+  // the older CAS may still commit. Require a new revision to settle the intent.
+  if(remote&&remote.revision!==pending.baseRevision&&equalMinutes(remote.minutes,pending.minutes))return {...record,confirmed:remote,checkedAt:now,pending:null,conflict:false};
   const revision=remote?.revision??null;
   const base=pending.baseRevision===undefined&&!remote?null:pending.baseRevision;
   return {...record,confirmed:remote,checkedAt:now,pending:{...pending,baseRevision:base},conflict:base!==revision};

@@ -71,8 +71,11 @@ export function createRoutineSyncCoordinator(o:Options){
     if(!remote){await readSettings();return;}
     row=await o.local.settings(current=>{
       // A newer explicit Save while the CAS was in flight must be retained.
-      if(current.pending&&current.pending.id!==intent.id&&current.pending.baseRevision===intent.baseRevision){
-        return observeRoutineSettings({...current,pending:{...current.pending,baseRevision:remote.revision}},remote,o.now());
+      if(current.pending&&current.pending.id!==intent.id&&current.pending.baseRevision===intent.baseRevision&&(!current.confirmed||current.confirmed.revision<=remote.revision)){
+        // The newest intent may have exactly the just-written value. Otherwise
+        // rebase without discarding it or raising a conflict against our own ACK.
+        if(equalMinutes(current.pending.minutes,remote.minutes))return observeRoutineSettings(current,remote,o.now());
+        return {...current,confirmed:remote,checkedAt:o.now(),pending:{...current.pending,baseRevision:remote.revision},conflict:false};
       }
       return observeRoutineSettings(current,remote,o.now());
     });publishSettings(row);
