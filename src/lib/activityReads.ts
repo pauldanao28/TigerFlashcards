@@ -1,4 +1,5 @@
 import {supabase} from "./supabase";
+import {invalidateRescueProgress} from "./weakRescueClient";
 import {createActivityReadCache,activityKey,sgActivityDay} from "./activityReadCache";
 export const WEAK_WORDS_UPDATED="flashkado:weak-words-updated";
 export const EXPLAINED_LINES_UPDATED="flashkado:explained-lines-updated";
@@ -17,8 +18,8 @@ async function assertAccount(userId:string){
 async function scoped<T>(userId:string,load:()=>Promise<T>):Promise<T>{
   await assertAccount(userId);const value=await load();await assertAccount(userId);return value;
 }
-export function signalWeakWordsMutation(userId:string,day=sgActivityDay()){
-  weakCount.invalidate(key(userId,day));weakRows.invalidate(key(userId,day));struggleDetails.invalidate(key(userId,day));
+export function signalWeakWordsMutation(userId:string,day=sgActivityDay(),rescuePoolChanged=true){
+  if(rescuePoolChanged)invalidateRescueProgress(userId,day);weakCount.invalidate(key(userId,day));weakRows.invalidate(key(userId,day));struggleDetails.invalidate(key(userId,day));
   if(typeof window!=="undefined")window.dispatchEvent(new CustomEvent(WEAK_WORDS_UPDATED,{detail:{userId,day}}));
 }
 export function signalExplainedLinesMutation(userId:string){
