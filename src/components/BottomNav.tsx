@@ -1,5 +1,5 @@
 "use client";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useState, useRef } from "react";
 import Link from "next/link";
 import { AnimatePresence } from "framer-motion";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -10,6 +10,8 @@ import { useAuth } from "@/context/AuthContext";
 import { useFriendsContext } from "@/context/FriendsContext";
 import { useIsMiniViewport } from "@/lib/useMiniViewport";
 import { supabase } from "@/lib/supabase";
+import {readWeakCount,WEAK_WORDS_UPDATED} from "@/lib/activityReads";
+import {createMutationCoalescer,sgActivityDay} from "@/lib/activityReadCache";
 import Logo from "@/components/Logo";
 import AddWordsSheet from "@/components/AddWordsSheet";
 import { SocialDock } from "@/components/SocialDock";
@@ -91,7 +93,9 @@ function BottomNavInner() {
   const [avatar, setAvatar] = useState<string | null>(null);
   const [referralCode, setReferralCode] = useState<string | null>(null);
   const [streak, setStreak] = useState(0);
-  const [weakWordsCount, setWeakWordsCount] = useState<number | null>(null);
+  const [weakBadge,setWeakBadge]=useState<{userId:string;day:string;count:number}|null>(null);
+  const weakAccountRef=useRef(user?.id);weakAccountRef.current=user?.id;
+  const weakWordsCount=weakBadge&&weakBadge.userId===user?.id&&weakBadge.day===sgActivityDay()?weakBadge.count:null;
   const [pendingWordsCount, setPendingWordsCount] = useState<number | null>(null);
   // Preload the three primary routes while the user is on any one of them.
   // Next.js normally prefetches links only when they are visible; proactively
@@ -121,26 +125,39 @@ function BottomNavInner() {
   useEffect(() => {
     if (!user?.id || loading) return;
     let cancelled = false;
-    const fetchCounts = async () => {
-      const todaySg = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-      const [pending, weak] = await Promise.all([
-        supabase.from("profiles").select("pending_words").eq("id", user.id).maybeSingle(),
-        supabase.rpc("count_weak_words", { p_today: todaySg }),
-      ]);
-      if (cancelled) return;
-      if (!pending.error && pending.data) setPendingWordsCount((pending.data.pending_words || []).length);
-      if (!weak.error && typeof weak.data === "number") setWeakWordsCount(weak.data);
+    // Preserve the existing pending queue read/setter path, including its
+    // original route/focus/struggle-event triggers. Only the weak counter shares
+    // the secondary read cache and delayed burst refresh.
+    const fetchPending=async()=>{
+      const pending=await supabase.from("profiles").select("pending_words").eq("id",user.id).maybeSingle();
+      if(cancelled)return;
+      if(!pending.error&&pending.data)setPendingWordsCount((pending.data.pending_words||[]).length);
+    };
+    const fetchWeak=()=>{
+      if(cancelled||!SHOW_ON.has(path)||document.visibilityState!=="visible"||!navigator.onLine)return;
+      const day=sgActivityDay(),id=user.id;
+      void readWeakCount(id,day).then(count=>{
+        if(!cancelled&&weakAccountRef.current===id&&day===sgActivityDay())setWeakBadge(previous=>previous?.userId===id&&previous.day===day&&previous.count===count?previous:{userId:id,day,count});
+      }).catch(()=>{});
+    };
+    const weakBurst=createMutationCoalescer(fetchWeak);
+    const fetchCounts=()=>{void fetchPending();fetchWeak();};
+    const onWeak=(event:Event)=>{
+      void fetchPending();
+      const detail=(event as CustomEvent<{userId:string;day:string}>).detail;
+      if(!detail||detail.userId===user.id&&detail.day===sgActivityDay())weakBurst.schedule();
     };
     void fetchCounts();
     const onFocus = () => { void fetchCounts(); };
     const onVisible = () => { if (document.visibilityState === "visible") void fetchCounts(); };
     window.addEventListener("focus", onFocus);
-    window.addEventListener("flashkado:weak-words-updated", onFocus);
+    window.addEventListener(WEAK_WORDS_UPDATED,onWeak);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
       window.removeEventListener("focus", onFocus);
-      window.removeEventListener("flashkado:weak-words-updated", onFocus);
+      window.removeEventListener(WEAK_WORDS_UPDATED,onWeak);
+      weakBurst.cancel();
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [user?.id, loading, path]);
@@ -150,14 +167,14 @@ function BottomNavInner() {
   useEffect(() => {
     if (!showQuickActions || !user) return;
     (async () => {
-      const todaySg = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Singapore" });
-      const [{ data: profile }, { data: weakCount }] = await Promise.all([
+      const todaySg=sgActivityDay();
+      const [{data:profile},weakCount]=await Promise.all([
         supabase
           .from("profiles")
           .select("is_admin, blocked_words, avatar_url, referral_code, streak_count, pending_words")
           .eq("id", user.id)
           .single(),
-        supabase.rpc("count_weak_words", { p_today: todaySg }),
+        readWeakCount(user.id,todaySg).catch(()=>null),
       ]);
       if (profile) {
         setIsAdmin(!!profile.is_admin);
@@ -167,7 +184,7 @@ function BottomNavInner() {
         setStreak(profile.streak_count || 0);
         setPendingWordsCount((profile.pending_words || []).length);
       }
-      if (typeof weakCount === "number") setWeakWordsCount(weakCount);
+      if(typeof weakCount==="number"&&weakAccountRef.current===user.id&&todaySg===sgActivityDay())setWeakBadge(previous=>previous?.userId===user.id&&previous.day===todaySg&&previous.count===weakCount?previous:{userId:user.id,day:todaySg,count:weakCount});
     })();
   }, [showQuickActions, user]);
 

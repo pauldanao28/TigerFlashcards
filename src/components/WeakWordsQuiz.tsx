@@ -1,6 +1,7 @@
 "use client";
 import { useState, useEffect, useRef } from "react";
 import { supabase } from "@/lib/supabase";
+import {signalWeakWordsMutation} from "@/lib/activityReads";
 import { motion, AnimatePresence } from "framer-motion";
 import { ChevronLeft, X, Loader2, Lightbulb, List } from "lucide-react";
 import { authedFetch } from "@/lib/authedFetch";
@@ -368,7 +369,7 @@ export default function WeakWordsQuiz({ userId, isAdmin = false, onClose }: { us
     // again here should count the same as missing it in a normal review.
     if (!passed) {
       supabase.rpc("record_daily_struggle", { target_user_id: userId, target_card_id: card.id })
-        .then(({ error }) => { if (error) console.error("Error recording daily struggle:", error); });
+        .then(({ error }) => { if (error) console.error("Error recording daily struggle:", error); else signalWeakWordsMutation(userId); });
     }
     // Do not clear after a single lucky correct guess. The daily failure log
     // remains eligible for another rescue quiz until the next day.
