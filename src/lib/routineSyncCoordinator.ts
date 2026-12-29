@@ -1,5 +1,5 @@
 import { ROUTINE_DIRTY_SYNC_MS, routineDay, type RoutineSession } from "./routineActiveTime";
-import { equalMinutes, observeRoutineDay, observeRoutineSettings, queueRoutineDay, queueRoutineSettings, resolveRoutineSettings, sameRoutineRows, strictRoutineUnion, type DayRecord, type RemoteDay, type RoutineMinutes, type SettingsRecord, type SettingsRemote } from "./routineSyncModel";
+import { assertRoutineDayRecord, assertRoutineRemoteDay, validRoutineDayKey, equalMinutes, observeRoutineDay, observeRoutineSettings, queueRoutineDay, queueRoutineSettings, resolveRoutineSettings, sameRoutineRows, strictRoutineUnion, type DayRecord, type RemoteDay, type RoutineMinutes, type SettingsRecord, type SettingsRemote } from "./routineSyncModel";
 const TTL=180_000;
 export type RoutineSyncApi={
   readDay(day:string):Promise<RemoteDay|null>;
@@ -12,11 +12,15 @@ export type RoutineSyncLocal={
  days():Promise<DayRecord[]>;
  settings(fn:(current:SettingsRecord)=>SettingsRecord):Promise<SettingsRecord>;
 };
-type Options={account:string;api:RoutineSyncApi;local:RoutineSyncLocal;online:()=>boolean;isCurrent:()=>boolean;now:()=>number;id:()=>string;onDay:(record:DayRecord)=>void;onSettings:(record:SettingsRecord)=>void;onStatus:(status:"local"|"syncing"|"synced"|"offline"|"error")=>void};
+type Options={account:string;api:RoutineSyncApi;local:RoutineSyncLocal;online:()=>boolean;isCurrent:()=>boolean;now:()=>number;id:()=>string;onDay:(record:DayRecord)=>void;onSettings:(record:SettingsRecord)=>void;onDayIssue?:(day:string,reason:string)=>void;onStatus:(status:"local"|"syncing"|"synced"|"offline"|"error")=>void};
 export function createRoutineSyncCoordinator(o:Options){
   let flight:Promise<void>|null=null,lastFlush=0,closed=false;
+  const issues=new Map<string,string>(),lastAttempt=new Map<string,number>();let attemptOrder=0;
+  const stale=(at:number)=>!at||o.now()<at||o.now()-at>=TTL;
   const live=()=>!closed&&o.isCurrent();
   const publishDay=(row:DayRecord)=>{if(live())o.onDay(row);};
+  const dayIssue=(day:string,reason:string)=>{if(issues.get(day)!==reason){issues.set(day,reason);if(live())o.onDayIssue?.(day,reason)}};
+  const validateDay=(day:string,row:unknown)=>assertRoutineDayRecord(o.account,day,row,o.now());
   const publishSettings=(row:SettingsRecord)=>{if(live())o.onSettings(row);};
   const status=(s:Parameters<Options["onStatus"]>[0])=>{if(live())o.onStatus(s);};
   const ensure=()=>{if(!live())throw new DOMException("Account changed","AbortError");};
@@ -31,8 +35,8 @@ export function createRoutineSyncCoordinator(o:Options){
     ensure();const row=await o.local.settings(record=>resolveRoutineSettings(record,choice,o.id()));publishSettings(row);
   };
   const readDay=async(day:string)=>{
-    ensure();const remote=await o.api.readDay(day);ensure();
-    const result=await o.local.day(day,record=>observeRoutineDay(record,remote,o.now()));publishDay(result);return result;
+    ensure();const remote=await o.api.readDay(day);ensure();assertRoutineRemoteDay(day,remote,o.now());
+    const result=await o.local.day(day,record=>{validateDay(day,record);const next=observeRoutineDay(record,remote,o.now());validateDay(day,next);return next});publishDay(result);return result;
   };
   const readSettings=async(legacy?:RoutineMinutes|null)=>{
     ensure();const remote=await o.api.readSettings();ensure();
@@ -51,20 +55,20 @@ export function createRoutineSyncCoordinator(o:Options){
   };
   const syncDay=async(input:DayRecord)=>{
     let row=input;
-    if(!row.checkedAt||o.now()-row.checkedAt>TTL)row=await readDay(row.day);
+    validateDay(row.day,row);if(stale(row.checkedAt))row=await readDay(row.day);
     for(let attempt=0;attempt<2&&row.pending.length;attempt++){
-      ensure();
+      ensure();validateDay(row.day,row);
       const merged=strictRoutineUnion(row.day,row.confirmed?.sessions??[],row.pending),revision=row.confirmed?.revision??null;
-      if(row.confirmed&&sameRoutineRows(merged,row.confirmed.sessions)){row=await o.local.day(row.day,r=>observeRoutineDay(r,row.confirmed,o.now()));publishDay(row);return;}
-      const remote=await o.api.writeDay(row.day,revision,merged);ensure();
-      if(remote){row=await o.local.day(row.day,r=>observeRoutineDay(r,remote,o.now()));publishDay(row);return;}
+      if(row.confirmed&&sameRoutineRows(merged,row.confirmed.sessions)){row=await o.local.day(row.day,r=>{validateDay(row.day,r);const next=observeRoutineDay(r,row.confirmed,o.now());validateDay(row.day,next);return next});publishDay(row);return;}
+      const remote=await o.api.writeDay(row.day,revision,merged);ensure();assertRoutineRemoteDay(row.day,remote,o.now());
+      if(remote){row=await o.local.day(row.day,r=>{validateDay(row.day,r);const next=observeRoutineDay(r,remote,o.now());validateDay(row.day,next);return next});publishDay(row);return;}
       row=await readDay(row.day);
     }
     if(row.pending.length)throw Error("Routine day sync conflict; pending retained");
   };
   const syncSettings=async(input:SettingsRecord)=>{
     let row=input;
-    if(!row.checkedAt||o.now()-row.checkedAt>TTL)row=await readSettings();
+    if(stale(row.checkedAt))row=await readSettings();
     if(!row.pending||row.conflict)return;
     const intent=row.pending;ensure();
     const remote=await o.api.writeSettings(row.confirmed?.revision??null,intent.minutes);ensure();
@@ -82,22 +86,51 @@ export function createRoutineSyncCoordinator(o:Options){
   };
   const cycle=async(force:boolean,refresh:boolean,legacy?:RoutineMinutes|null)=>{
     if(!live())return;
-    const day=routineDay(o.now());
+    const day=routineDay(o.now()),failedThisCycle=new Set<string>();
+    let operationFailed=false,settingsReadFailed=false,localDay:DayRecord|null=null,settings:SettingsRecord|null=null;
+    const failDay=(target:string,reason:string)=>{operationFailed=true;failedThisCycle.add(target);dayIssue(target,reason)};
     try{
-      const localDay=await o.local.day(day,r=>r),localSettings=await o.local.settings(r=>r);
-      publishDay(localDay);publishSettings(localSettings);
+      // Invalid local records are retained, never repaired/dropped here. A bad
+      // today must not prevent a different day or the settings from syncing.
+      try{const row=await o.local.day(day,r=>r);validateDay(day,row);localDay=row;publishDay(row)}catch{failDay(day,"Local routine day failed validation; data retained")}
+      ensure();
+      try{settings=await o.local.settings(r=>r);publishSettings(settings)}catch{operationFailed=true}
       if(!o.online()){status("offline");return;}
-      if(refresh&&(!localDay.checkedAt||o.now()-localDay.checkedAt>=TTL))await readDay(day);
-      let settings=await o.local.settings(r=>r);
-      if(refresh&&(!settings.checkedAt||!settings.legacyChecked||o.now()-settings.checkedAt>=TTL))settings=await readSettings(legacy);
-      const days=await o.local.days(),pending=days.filter(r=>r.pending.length).sort((a,b)=>a.day.localeCompare(b.day));
-      if(!pending.length&&(!settings.pending||settings.conflict)){status(settings.conflict?"local":"synced");return;}
-      if(!force&&lastFlush&&o.now()-lastFlush<ROUTINE_DIRTY_SYNC_MS)return;
+      if(refresh&&localDay&&stale(localDay.checkedAt)){
+        try{localDay=await readDay(day);issues.delete(day)}catch{failDay(day,"Routine day refresh deferred; data retained")}
+      }
+      ensure();
+      if(settings&&refresh&&(stale(settings.checkedAt)||!settings.legacyChecked)){
+        try{settings=await readSettings(legacy)}catch{operationFailed=true;settingsReadFailed=true}
+      }
+      const days=await o.local.days(),pending:DayRecord[]=[];
+      for(const row of days){
+        const target=validRoutineDayKey(row?.day)?row.day:"unknown";
+        try{validateDay(target,row);if(row.pending.length&&!failedThisCycle.has(target))pending.push(row);else if(!row.pending.length&&!failedThisCycle.has(target)&&!stale(row.checkedAt))issues.delete(target)}
+        catch{failDay(target,"Local routine day failed validation; data retained")}
+      }
+      const present=new Set(days.map(r=>validRoutineDayKey(r?.day)?r.day:"unknown"));present.add(day);
+      for(const target of issues.keys())if(!present.has(target))issues.delete(target);
+      const pendingKeys=new Set(pending.map(r=>r.day));
+      for(const target of lastAttempt.keys())if(!pendingKeys.has(target)&&!failedThisCycle.has(target))lastAttempt.delete(target);
+      // Keep the existing two-day write budget. Failed/conflicted dates rotate
+      // behind unattempted dates instead of permanently blocking the oldest two.
+      pending.sort((a,b)=>(lastAttempt.get(a.day)??0)-(lastAttempt.get(b.day)??0)||a.day.localeCompare(b.day));
+      if(!pending.length&&(!settings?.pending||settings.conflict)){status(operationFailed||issues.size?"error":settings?.conflict?"local":"synced");return;}
+      if(!force&&lastFlush&&o.now()>=lastFlush&&o.now()-lastFlush<ROUTINE_DIRTY_SYNC_MS){if(operationFailed||issues.size)status("error");return;}
       lastFlush=o.now();status("syncing");
-      for(const row of pending.slice(0,2)){ensure();await syncDay(row);}
-      if(settings.pending&&!settings.conflict){ensure();await syncSettings(settings);}
+      for(const row of pending.slice(0,2)){
+        ensure();lastAttempt.set(row.day,++attemptOrder);
+        try{await syncDay(row);issues.delete(row.day)}
+        catch{failDay(row.day,"Routine day synchronization deferred or conflicted; data retained")}
+      }
+      ensure();
+      if(settings?.pending&&!settings.conflict&&!settingsReadFailed){
+        try{await syncSettings(settings)}catch{operationFailed=true}
+      }
+      ensure();
       const remaining=await o.local.days();const finalSettings=await o.local.settings(r=>r);
-      status(remaining.some(r=>r.pending.length)||!!finalSettings.pending?"local":"synced");
+      status(operationFailed||issues.size?"error":remaining.some(r=>Array.isArray(r?.pending)&&r.pending.length)||!!finalSettings.pending?"local":"synced");
     }catch{status("error");}
   };
   const refresh=(force=false,read=false,legacy?:RoutineMinutes|null)=>{

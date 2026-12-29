@@ -1,4 +1,4 @@
-import { ROUTINE_SKILLS, mergeRoutineSessions, validRoutineSession, blankRoutineTotals, type RoutineSession, type RoutineSkill } from "./routineActiveTime";
+import { ROUTINE_SKILLS, mergeRoutineSessions, validRoutineSession, blankRoutineTotals, dayBounds, routineDay, type RoutineSession, type RoutineSkill } from "./routineActiveTime";
 export type RoutineMinutes=Record<RoutineSkill,number>;
 export type RemoteDay={revision:number;sessions:RoutineSession[]};
 export type DayRecord={account:string;day:string;confirmed:RemoteDay|null;checkedAt:number;pending:RoutineSession[]};
@@ -9,6 +9,48 @@ export const blankDay=(account:string,day:string):DayRecord=>({account,day,confi
 export const blankSettings=(account:string):SettingsRecord=>({account,confirmed:null,checkedAt:0,pending:null,conflict:false,legacyChecked:false});
 export const MAX_DAY_SESSIONS=512;
 export const MAX_DAY_BYTES=240_000;
+const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export function validRoutineDayKey(day:unknown):day is string{
+  if(typeof day!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(day))return false;
+  const [lo]=dayBounds(day);return Number.isFinite(lo)&&routineDay(lo)===day;
+}
+// Mirror the new additive SQL wire constraints before touching the network.
+// Do not silently sanitize corrupt local rows or drop their pending content.
+export function assertRoutineWireDay(day:string,rows:unknown,now:number):asserts rows is RoutineSession[]{
+  if(!validRoutineDayKey(day)||!Number.isFinite(now)||!Array.isArray(rows)||rows.length>MAX_DAY_SESSIONS)throw Error("Invalid routine day payload");
+  const [lo,hi]=dayBounds(day);
+  if(lo>now+5000)throw Error("Routine day is in the future");
+  const seen=new Set<string>();
+  for(const value of rows){
+    if(!validRoutineSession(value,day)||Object.keys(value).length!==4||!UUID.test(value.id)||seen.has(value.id)||value.started<lo-900000||value.started>=hi||!value.intervals.length)throw Error("Invalid routine session identity or bounds");
+    seen.add(value.id);
+    let prev=lo;
+    for(const i of value.intervals){
+      if(Object.keys(i).length!==2||i.start<prev||i.end>value.started+901000||i.end>now+5000)throw Error("Invalid routine session interval bounds");
+      prev=i.end;
+    }
+  }
+  const serial=JSON.stringify(rows);
+  // All wire text is ASCII UUIDs/known skill names. JSONB textual form adds
+  // separators/spaces; conservative bound also checks the server’s byte cap.
+  if(serial.length>MAX_DAY_BYTES||serial.length+(serial.match(/[:,]/g)?.length??0)>262144)throw Error("Routine day exceeds local payload limit");
+}
+export function assertRoutineRemoteDay(day:string,remote:unknown,now:number):asserts remote is RemoteDay|null{
+  if(remote===null)return;
+  if(!remote||typeof remote!=="object")throw Error("Invalid routine day response");
+  const row=remote as RemoteDay;
+  if(!Number.isSafeInteger(row.revision)||row.revision<1)throw Error("Invalid routine day revision");
+  assertRoutineWireDay(day,row.sessions,now);
+}
+export function assertRoutineDayRecord(account:string,day:string,record:unknown,now:number):asserts record is DayRecord{
+  if(!record||typeof record!=="object")throw Error("Invalid routine local journal");
+  const row=record as DayRecord;
+  if(row.account!==account||row.day!==day||!Number.isFinite(row.checkedAt)||row.checkedAt<0)throw Error("Invalid routine local identity");
+  assertRoutineRemoteDay(day,row.confirmed,now);
+  assertRoutineWireDay(day,row.pending,now);
+  // Detect conflict or size cap across confirmed and pending before any RPC.
+  assertRoutineWireDay(day,strictRoutineUnion(day,row.confirmed?.sessions??[],row.pending),now);
+}
 export function normalizeMinutes(value:unknown):RoutineMinutes|null{
   if(!value||typeof value!=="object")return null;
   const out=blankRoutineTotals(),obj=value as Record<string,unknown>;

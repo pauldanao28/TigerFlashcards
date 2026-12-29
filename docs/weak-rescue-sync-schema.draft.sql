@@ -49,18 +49,24 @@ create policy weak_rescue_insert_owner on public.weak_rescue_rounds for insert t
 create function public.weak_rescue_progress(p_today date)
 returns table(eligible_ids uuid[],completed_ids uuid[])
 language sql stable security invoker set search_path=public,pg_temp as $$
-  with valid as (
-    select distinct us.card_id from public.user_scores us
-    join public.master_cards mc on mc.id=us.card_id
-    where us.user_id=(select auth.uid())
-  ), eligible as (
-    select distinct ds.card_id from public.daily_struggles ds join valid v on v.card_id=ds.card_id
-    where ds.user_id=(select auth.uid()) and ds.struggle_date=p_today and ds.fail_count>=3 and ds.cleared_at is null
+  -- Start from the requested day's small rescue/struggle rows. Membership
+  -- existence is checked for those candidate IDs, not a full deck CTE.
+  with eligible as (
+    select distinct ds.card_id from public.daily_struggles ds
+    where ds.user_id=(select auth.uid()) and ds.struggle_date=p_today
+      and ds.fail_count>=3 and ds.cleared_at is null
+      and exists(
+        select 1 from public.user_scores us join public.master_cards mc on mc.id=us.card_id
+        where us.user_id=(select auth.uid()) and us.card_id=ds.card_id
+      )
   ), completed as (
-    select distinct v.card_id from public.weak_rescue_rounds r
+    select distinct c.card_id from public.weak_rescue_rounds r
     cross join lateral unnest(r.completed_card_ids) as c(card_id)
-    join valid v on v.card_id=c.card_id
     where r.user_id=(select auth.uid()) and r.study_date=p_today
+      and exists(
+        select 1 from public.user_scores us join public.master_cards mc on mc.id=us.card_id
+        where us.user_id=(select auth.uid()) and us.card_id=c.card_id
+      )
   )
   select coalesce((select array_agg(card_id order by card_id) from eligible),'{}'::uuid[]),
          coalesce((select array_agg(card_id order by card_id) from completed),'{}'::uuid[])

@@ -5,7 +5,7 @@ import { createRoutineTracker, emptyRoutineSnapshot, type RoutineTracker } from 
 import { routineJournalPrefix, validRoutineSession, type RoutineMode, type RoutineSkill, type RoutineSession } from "@/lib/routineActiveTime";
 import { createRoutineSyncCoordinator, type RoutineSyncCoordinator } from "@/lib/routineSyncCoordinator";
 import { mutateRoutineDay, mutateRoutineSettings, readRoutineDays } from "@/lib/routineSyncOutbox";
-import { normalizeMinutes, queueRoutineDay, queueRoutineSettings, resolveRoutineSettings, type RoutineMinutes, type SettingsRecord } from "@/lib/routineSyncModel";
+import { assertRoutineDayRecord, normalizeMinutes, queueRoutineDay, queueRoutineSettings, resolveRoutineSettings, type RoutineMinutes, type SettingsRecord } from "@/lib/routineSyncModel";
 import { createRoutineSyncTransport } from "@/lib/routineSyncSupabase";
 import { supabase } from "@/lib/supabase";
 
@@ -52,6 +52,7 @@ export function RoutineTimeProvider({children}:{children:ReactNode}){
     storage:()=>localStorage,id:()=>crypto.randomUUID(),
     onCheckpoint:(uid,day,row)=>{
       const task=mutateRoutineDay(uid,day,old=>queueRoutineDay(old,row)).then(result=>{
+        assertRoutineDayRecord(uid,day,result,Date.now());
         if(accountRef.current===uid)instance.current?.ingestCloud(uid,day,result.confirmed?.sessions??[],result.pending);
       }).catch(()=>{instance.current?.setCloudStatus(uid,"error");});
       localWrites.current.add(task);void task.finally(()=>localWrites.current.delete(task));
@@ -74,7 +75,7 @@ export function RoutineTimeProvider({children}:{children:ReactNode}){
       try{
         // Open local data first; no network or cross-account session assumptions.
         const days=await readRoutineDays(uid);if(abort.signal.aborted||accountRef.current!==uid)return;
-        for(const row of days)tracker.ingestCloud(uid,row.day,row.confirmed?.sessions??[],row.pending);
+        for(const row of days){try{assertRoutineDayRecord(uid,row?.day,row,Date.now());tracker.ingestCloud(uid,row.day,row.confirmed?.sessions??[],row.pending)}catch{tracker.setCloudStatus(uid,"error");console.warn("Routine local journal day deferred; data retained.")}}
         const settings=await mutateRoutineSettings(uid,r=>r);if(abort.signal.aborted||accountRef.current!==uid)return;setRecord(settings);
         let legacy:RoutineMinutes|null=null;
         try{
@@ -82,10 +83,10 @@ export function RoutineTimeProvider({children}:{children:ReactNode}){
           const prefix="flashkado-routine-v2:"+encodeURIComponent(uid)+":";
           const grouped=new Map<string,RoutineSession[]>();
           for(let n=0;n<localStorage.length;n++){const key=localStorage.key(n);if(!key?.startsWith(prefix))continue;const day=key.slice(prefix.length,prefix.length+10);try{const row=JSON.parse(localStorage.getItem(key)??"null");if(validRoutineSession(row,day)&&key===routineJournalPrefix(uid,day)+row.id)grouped.set(day,[...(grouped.get(day)??[]),row]);}catch{}}
-          for(const [day,rows] of grouped){const result=await mutateRoutineDay(uid,day,old=>rows.reduce(queueRoutineDay,old));if(abort.signal.aborted||accountRef.current!==uid)return;tracker.ingestCloud(uid,day,result.confirmed?.sessions??[],result.pending);}
+          for(const [day,rows] of grouped){try{const result=await mutateRoutineDay(uid,day,old=>{const next=rows.reduce(queueRoutineDay,old);assertRoutineDayRecord(uid,day,next,Date.now());return next});if(abort.signal.aborted||accountRef.current!==uid)return;tracker.ingestCloud(uid,day,result.confirmed?.sessions??[],result.pending)}catch{tracker.setCloudStatus(uid,"error");console.warn("Routine legacy journal day deferred; data retained.")}}
         }catch{tracker.setCloudStatus(uid,"error");}
         if(abort.signal.aborted||accountRef.current!==uid)return;verified=true;
-        const sync=createRoutineSyncCoordinator({account:uid,api:createRoutineSyncTransport(uid,()=>getReadAccessToken(uid),live,abort.signal),local:{day:(day,mutate)=>mutateRoutineDay(uid,day,mutate),days:()=>readRoutineDays(uid),settings:mutate=>mutateRoutineSettings(uid,mutate)},online:()=>navigator.onLine,isCurrent:live,now:()=>Date.now(),id:()=>crypto.randomUUID(),onDay:row=>tracker.ingestCloud(uid,row.day,row.confirmed?.sessions??[],row.pending),onSettings:setRecord,onStatus:status=>tracker.setCloudStatus(uid,status)});
+        const sync=createRoutineSyncCoordinator({account:uid,api:createRoutineSyncTransport(uid,()=>getReadAccessToken(uid),live,abort.signal),local:{day:(day,mutate)=>mutateRoutineDay(uid,day,mutate),days:()=>readRoutineDays(uid),settings:mutate=>mutateRoutineSettings(uid,mutate)},online:()=>navigator.onLine,isCurrent:live,now:()=>Date.now(),id:()=>crypto.randomUUID(),onDay:row=>tracker.ingestCloud(uid,row.day,row.confirmed?.sessions??[],row.pending),onSettings:setRecord,onDayIssue:(day,reason)=>console.warn("Routine day deferred:",day,reason),onStatus:status=>tracker.setCloudStatus(uid,status)});
         coordinator.current=instanceSync=sync;
         await sync.refresh(false,true,legacy);
       }catch{if(!abort.signal.aborted)tracker.setCloudStatus(uid,"error");}
