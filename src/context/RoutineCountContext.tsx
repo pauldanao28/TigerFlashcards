@@ -3,6 +3,8 @@ import {createContext,useContext,useEffect,useRef,useState,type ReactNode} from 
 import {useAuth} from "@/context/AuthContext";
 import {countDay,COUNT_SKILLS,COUNT_TARGETS,COUNT_SOURCES,countReceiptKey,normalizeTargets,type CountSkill,type CountReceipt} from "@/lib/routineCountModel";
 import {countIdb} from "@/lib/routineCountIdb";
+import {mutateOutbox,readReadAloudRoutineReceipts,removeTransferredReadAloudReceipts} from "@/lib/readAloudSyncOutbox";
+import {transferReadAloudRoutineReceipts} from "@/lib/readAloudRoutineBridge";
 import {createCountLane,type Snapshot,type TargetRow} from "@/lib/routineCountTransport";
 import {bindCountAccount,COUNT_SOURCE_UPDATED,COUNT_SOURCE_ERROR} from "@/lib/routineCountClient";
 import {readReviewQueue,type QueuedReview} from "@/lib/offlineReviewQueue";
@@ -33,6 +35,12 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
   let snapshotFresh=false,flight=false,rerun=false,next:ReturnType<typeof setTimeout>|null=null,lastAttempt=0,retries=0;
   const store=countIdb(account),lane=createCountLane(account,()=>alive);
   const current=()=>alive&&lane.current();
+  let bridgeFlight:Promise<number>|null=null,bridgeError:string|undefined;
+  function transferBridge(){
+   if(bridgeFlight)return bridgeFlight;
+   const task=transferReadAloudRoutineReceipts({read:()=>readReadAloudRoutineReceipts(uid),record:r=>store.record(r),remove:async rows=>{await mutateOutbox(uid,x=>current()?removeTransferredReadAloudReceipts(x,rows):x)},isCurrent:current});
+   bridgeFlight=task;void task.then(()=>{if(bridgeFlight===task)bridgeFlight=null},()=>{if(bridgeFlight===task)bridgeFlight=null});return task;
+  }
   function overlay(){
    if(!current()||day!==countDay())return;
    const counts={...(baseline?.counts??empty())},pending=empty(),known=new Set((baseline?.receipts??[]).map(countReceiptKey)),knownReviews=new Set(baseline?.reviews??[]),knownRescue=new Set(baseline?.rescue??[]);
@@ -42,7 +50,12 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
    setState({account,day,counts,pending,targets,status,message});
   }
   async function collect(){
-   const d=day,rows=await store.day(d);if(!current()||d!==day)return;
+   const d=day;
+   // A full destination still needs its existing pending rows flushed. Do not
+   // let bridge backpressure prevent the normal outbox from making progress.
+   try{await transferBridge();bridgeError=undefined}catch(e){bridgeError=e instanceof Error?e.message:"Read Aloud activity transfer unavailable";}
+   if(!current()||d!==day)return;
+   const rows=await store.day(d);if(!current()||d!==day)return;
    for(const row of rows)if(row.pending)seen.receipts.set(countReceiptKey(row.receipt),row.receipt);
    for(const r of readReviewQueue(uid))if(uuid.test(r.id)&&Number.isFinite(Date.parse(r.reviewedAt))&&countDay(Date.parse(r.reviewedAt))===d)seen.reviews.set(r.id,r);
    for(const r of createWeakRescueOutbox(localStorage,uid).list())if(uuid.test(r.round_id)&&r.study_date===d)seen.rescue.set(r.round_id,r);
@@ -52,7 +65,7 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
    try{
     if(day!==countDay()){day=countDay();baseline=null;seen=local();snapshotFresh=false;status="loading";message=undefined}
     await collect();if(!current())return;
-    if(!navigator.onLine){status="offline";message="Activity saved locally. Sync when online.";overlay();return}
+    if(!navigator.onLine){status=bridgeError?"error":"offline";message=bridgeError??"Activity saved locally. Sync when online.";overlay();return}
     const startedDay=day,rows=await store.pending(50);
     if(rows.length){
       const canonical=await lane.append(rows);if(!current())return;
@@ -75,8 +88,11 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
     // queues remain their source of truth and are never written by this provider.
     for(const r of snap.receipts)seen.receipts.delete(countReceiptKey(r));for(const id of snap.reviews)seen.reviews.delete(id);for(const id of snap.rescue)seen.rescue.delete(id);
     const pending=await store.pending(1);if(!current())return;
-    status=pending.length||seen.reviews.size||seen.rescue.size||seen.receipts.size?"pending":"synced";message=status==="pending"?"Some activity is waiting to sync.":undefined;overlay();
-    retries=0;if(pending.length)schedule(60000);
+    status=bridgeError?"error":pending.length||seen.reviews.size||seen.rescue.size||seen.receipts.size?"pending":"synced";
+    message=bridgeError??(status==="pending"?"Some activity is waiting to sync.":undefined);overlay();
+    if(pending.length){retries=0;schedule(60000);}
+    else if(bridgeError){if(retries<3)schedule(Math.min(300000,60000*2**retries++));}
+    else retries=0;
    }catch(e){if(current()){status="error";message=e instanceof Error?e.message:"Count sync unavailable";overlay();if(navigator.onLine&&retries<3)schedule(Math.min(300000,60000*2**retries++));}}
    finally{flight=false;if(rerun&&current()){rerun=false;schedule(60000);}}
   }
@@ -90,13 +106,13 @@ export function RoutineCountProvider({children}:{children:ReactNode}){
    if(d?.account!==account&&d?.userId!==account)return;
    if(day!==countDay()){day=countDay();baseline=null;seen=local();snapshotFresh=false;}
    retries=0;if(flight)rerun=true;
-   void collect().then(()=>{if(current()){status=navigator.onLine?"pending":"offline";overlay();schedule();}}).catch(e=>{if(current()){status="error";message=e instanceof Error?e.message:"Count storage unavailable";overlay()}});
+   void collect().then(()=>{if(current()){status=bridgeError?"error":navigator.onLine?"pending":"offline";message=bridgeError;overlay();schedule();}}).catch(e=>{if(current()){status="error";message=e instanceof Error?e.message:"Count storage unavailable";overlay()}});
   }
   function failed(event:Event){const d=(event as CustomEvent).detail;if(d?.account===account&&current()){status="error";message=d.message;overlay()}}
   function wake(){
    if(!current())return;
    retries=0;if(day!==countDay()){day=countDay();baseline=null;seen=local();snapshotFresh=false;status="loading";overlay();schedule(0)}
-   else if(!snapshotFresh||status==="pending"||status==="offline"||status==="error")schedule(0);
+   else if(!snapshotFresh||status==="pending"||status==="offline"||status==="error"||Date.now()-lastAttempt>=180000)schedule(0);
   }
   // Only an intentional target save writes settings; no writes on mount,
   // idle, typing, or time. Require loaded server revision, not a local guess.

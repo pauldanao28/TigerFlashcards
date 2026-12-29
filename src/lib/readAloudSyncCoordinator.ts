@@ -1,5 +1,5 @@
 import {emptySyncState,type SyncIntent,type PendingIntent,type SyncState} from "./readAloudSyncState";
-import {appendIntent,acknowledgeOutbox,optimisticSyncView,replaceBlockedIntent,type Outbox} from "./readAloudSyncOutbox";
+import {appendIntent,appendCountedReadAloudIntent,acknowledgeOutbox,optimisticSyncView,replaceBlockedIntent,type Outbox} from "./readAloudSyncOutbox";
 import {parseSyncRow,flushReadAloudIntents,type SyncTransport} from "./readAloudSyncTransport";
 import type {LegacyBackup} from "./readAloudSyncLegacy";
 export const SYNC_READ_TTL=180_000, SYNC_DELAY=30_000, SYNC_MAX_DELAY=60_000;
@@ -67,9 +67,10 @@ export function createReadAloudCoordinator(c:Config){
       const current=await local(x=>x.legacyQueued?x:!legacy.active&&!legacy.shelf.length?{...x,legacyBackup:backup,legacyQueued:true,legacyAcknowledged:true}:appendIntent({...x,legacyBackup:backup},{kind:"import",state:legacy}));
       guard();onLocalReady?.(current);publish(current);if(current.pending.length)arm();await refresh(false);
     },
-    async mutate(intent:SyncIntent,retainConflict=false){
+    async mutate(intent:SyncIntent,retainConflict=false,routineDay?:string){
       let accepted=false;
       const current=await local(x=>{
+        if(routineDay!==undefined){const next=appendCountedReadAloudIntent(x,intent,routineDay);accepted=next!==x;return next;}
         const next=appendIntent(x,intent),view=optimisticSyncView(next,emptySyncState());
         if(view.conflict&&!retainConflict)return x;
         accepted=true;return next;

@@ -19,6 +19,9 @@ function parseSnapshot(value:unknown):Snapshot{
 export function createCountLane(account:string,isCurrent:()=>boolean){
  const lifetime=new AbortController();
  const {data:{subscription}}=supabase.auth.onAuthStateChange((kind,session)=>{
+  // INITIAL_SESSION can be null while auth restores the already scoped account.
+  // Every operation still requires a matching valid session before and after RPC.
+  if(kind==="INITIAL_SESSION"&&!session)return;
   if(kind==="SIGNED_OUT"||kind==="PASSWORD_RECOVERY"||session?.user.id!==account)lifetime.abort();
  });
  const verify=()=>{if(lifetime.signal.aborted||!isCurrent())throw Error("Count account changed");};

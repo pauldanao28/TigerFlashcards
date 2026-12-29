@@ -1,6 +1,5 @@
 "use client";
-import {recordRoutineCompletion} from "@/lib/routineCountClient";
-import {countDay,readAloudRepeatIdentity} from "@/lib/routineCountModel";
+import {countDay} from "@/lib/routineCountModel";
 
 import { useEffect, useRef, useState } from "react";
 import { BookOpen, Check, RotateCcw, X } from "lucide-react";
@@ -68,10 +67,10 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   useEffect(()=>{if(!view.ready&&pending.current){pending.current.abort();pending.current=null;setGenerating(false);}},[view.ready]);
   const current=()=>sync.latest.current.state;
 
-  async function mutate(action:SyncIntent,retainConflict=false,flush=false,shadowExpected?:string){
+  async function mutate(action:SyncIntent,retainConflict=false,flush=false,shadowExpected?:string,routineDay?:string){
     if(!alive.current||!sync.latest.current.ready||closing.current||!(shadowExpected?shadowCurrent(shadowExpected):normalCurrent()))return false;
     try{
-      const task=sync.mutate(action,retainConflict);localOps.current.add(task);
+      const task=sync.mutate(action,retainConflict,routineDay);localOps.current.add(task);
       let accepted:boolean;try{accepted=await task;}finally{localOps.current.delete(task);}
       if(!alive.current)return false;
       setShelfMessage(accepted?"": "Practice changed or shelf is full. Review the latest progress before continuing.");
@@ -135,18 +134,16 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   async function understood(){
     const p=observe(current());if(!p||p.understood||!ready||!normalCurrent()||completionBusy.current)return;
     completionBusy.current=true;const day=countDay();
-    try{if(await mutate({kind:"understood",id:p.id,epoch:p.epoch})){setShowMeaning(false);await recordRoutineCompletion(userId,"read_aloud_understood",p.id,day);}}
+    try{if(await mutate({kind:"understood",id:p.id,epoch:p.epoch},false,false,undefined,day))setShowMeaning(false);}
     finally{completionBusy.current=false;}
   }
   async function completeRepeat(shadowExpected?:string){
     const p=observe(current());
     if(completionBusy.current||!p||!ready||!p.understood||p.completed>=p.target||!(shadowExpected?shadowCurrent(shadowExpected):normalCurrent()))return false;
     completionBusy.current=true;
-    const day=countDay(),unit=readAloudRepeatIdentity(p.id,p.epoch,p.completed+1);
+    const day=countDay();
     try{
-      const accepted=await mutate({kind:"repeat",id:p.id,epoch:p.epoch},false,false,shadowExpected);
-      if(accepted)await recordRoutineCompletion(userId,"read_aloud_repeat",unit,day);
-      return accepted;
+      return await mutate({kind:"repeat",id:p.id,epoch:p.epoch,ordinal:p.completed+1},false,false,shadowExpected,day);
     }finally{completionBusy.current=false;}
   }
   function repeat(){void completeRepeat();}

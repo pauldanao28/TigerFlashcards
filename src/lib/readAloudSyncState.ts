@@ -8,7 +8,7 @@ export type LegacyOverlapChoice={expected:Observed;level:string;minutes:number;l
 export type LegacyResolution={expected:Observed|null;active:"local"|"cloud";reviewedRevision:number|null;overlaps:Record<string,LegacyOverlapChoice>};
 type ReviewRemove={kind:"remove";observed:Observed;tombstone:string;nextEpoch:string};
 type BasicSyncIntent=
-  | {kind:"repeat";id:string;epoch:string}
+  | {kind:"repeat";id:string;epoch:string;ordinal?:number}
   | {kind:"understood";id:string;epoch:string}
   | {kind:"target";id:string;epoch:string;target:number}
   | {kind:"save";id:string;epoch:string;label:string;observedTombstone:string|null;practice?:Practice}
@@ -98,7 +98,19 @@ export function applyIntent(current:SyncState,intent:SyncIntent,baseRevision:num
     case "repeat":case "understood":case "target":{
       if(!sameEpoch(intent.id,intent.epoch))return conflict("Practice changed or was removed");
       const p=s.passages[intent.id];
-      if(intent.kind==="repeat"){if(!p.understood)return conflict("Understand the passage first");p.completed=Math.min(p.target,p.completed+1);}
+      if(intent.kind==="repeat"){
+        if(!p.understood)return conflict("Understand the passage first");
+        // New clients submit the exact observed next ordinal. Two devices that
+        // complete the same observed unit replay as one, never as two increments.
+        // Existing stored pre-upgrade intents retain their original semantics.
+        if(intent.ordinal!==undefined){
+          if(!positive(intent.ordinal)||intent.ordinal>10)return conflict("Invalid repeat ordinal");
+          if(intent.ordinal>p.completed){
+            if(intent.ordinal!==p.completed+1||intent.ordinal>p.target)return conflict("Repeat progress changed");
+            p.completed=intent.ordinal;
+          }
+        }else p.completed=Math.min(p.target,p.completed+1);
+      }
       else if(intent.kind==="understood")p.understood=true;
       else {if(!validTarget(intent.target)||intent.target<p.completed)return conflict("Target is below current progress");p.target=intent.target;}
       break;
