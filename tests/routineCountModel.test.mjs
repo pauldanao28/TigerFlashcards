@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {COUNT_TARGETS,countDay,countReceipt,countReceiptKey,countUnique,normalizeTargets,createCountOutbox} from "../src/lib/routineCountModel.ts";
+import {COUNT_TARGETS,countDay,countReceipt,countReceiptKey,countUnique,normalizeTargets,createCountOutbox,watchSectionIdentity} from "../src/lib/routineCountModel.ts";
 const store=new Map();const storage={get length(){return store.size},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)};
 const day=countDay(),yesterday=countDay(Date.now()-86400000);
 const a=createCountOutbox(storage,"a"),b=createCountOutbox(storage,"b");
@@ -15,3 +15,5 @@ assert.throws(()=>countReceipt("utility","x",day));assert.throws(()=>countReceip
 assert.throws(()=>countReceipt("watch","x",countDay(Date.now()+86400000)));
 assert.equal(countReceiptKey(receipt),countReceiptKey({...receipt,study_date:yesterday}));
 console.log("count-only source, unique identity, owner/day/ACK and target cases passed");
+
+assert.equal(watchSectionIdentity("abcdefghijk",12)?.key,watchSectionIdentity("abcdefghijk",179)?.key);assert.notEqual(watchSectionIdentity("abcdefghijk",179)?.key,watchSectionIdentity("abcdefghijk",180)?.key);assert.equal(watchSectionIdentity("bad",10),null);assert.equal(watchSectionIdentity("abcdefghijk",NaN),null);

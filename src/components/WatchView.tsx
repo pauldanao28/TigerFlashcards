@@ -1,4 +1,6 @@
 "use client";
+import { recordRoutineCompletion } from "@/lib/routineCountClient";
+import { watchSectionIdentity } from "@/lib/routineCountModel";
 import SourceStudy from "@/components/SourceStudy";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronLeft, ChevronUp, List, MonitorPlay, Play, Plus, Repeat, RotateCcw, Sparkles, Trash2, Upload, X } from "lucide-react";
@@ -97,6 +99,12 @@ export default function WatchView({ userId, onClose }: { userId: string; onClose
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
+  const [routineFinish,setRoutineFinish]=useState<{key:string;message:string}|null>(null);
+  const routineBusy=useRef(false);
+  // Fixed video-position sections are stable across replay, transcript edits and days. They are NOT time spent.
+  const section=videoId?watchSectionIdentity(videoId,currentTime):null;
+  const sectionIndex=section?.index??0;
+  const sectionKey=section?.key??"";
 
   const playerHostRef = useRef<HTMLDivElement>(null);
   const playerRef = useRef<YT.Player | null>(null);
@@ -570,6 +578,7 @@ export default function WatchView({ userId, onClose }: { userId: string; onClose
     <div className="fixed inset-0 z-[300] bg-slate-50 flex flex-col">
       {reviewMaterialId && <SourceStudy userId={userId} type="watcher" materialId={reviewMaterialId} onClose={()=>setReviewMaterialId(null)}/>}
       {phase === "watching" && <button className="shrink-0 bg-indigo-50 text-indigo-700 py-2 text-sm font-bold" onClick={()=>{if(savedIdRef.current){setReviewMaterialId(savedIdRef.current);}else window.alert("Please wait for this material to finish saving, then retry.");}}>Review Vocabulary</button>}
+      {phase === "watching"&&section&&lines.length>0&&!playerError&&<div className="bg-white px-5 py-2 text-right shrink-0"><button type="button" onClick={async()=>{const key=sectionKey;if(!key||routineBusy.current)return;routineBusy.current=true;try{const added=await recordRoutineCompletion(userId,"watch",key);setRoutineFinish({key,message:added?"Section saved · awaiting sync":"Already recorded or unavailable"});}finally{routineBusy.current=false;}}} className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white">Finish section {formatTime(sectionIndex*180)}–{formatTime((sectionIndex+1)*180)}</button>{routineFinish?.key===sectionKey&&<span role="status" className="ml-2 text-xs text-slate-500">{routineFinish.message}</span>}</div>}
       {/* Header */}
       <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 bg-white shrink-0">
         <button

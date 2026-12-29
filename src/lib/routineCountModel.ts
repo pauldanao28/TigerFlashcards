@@ -48,3 +48,6 @@ export function createCountOutbox(storage:Storage,account:string){
   pruneConfirmed(before:string){for(const row of list())if(row.confirmed&&row.receipt.study_date<before)storage.removeItem(key(row.receipt));},
  };
 }
+
+// Stable position sections (not time practiced): user explicitly marks completion.
+export function watchSectionIdentity(videoId:string,time:number){if(!/^[A-Za-z0-9_-]{11}$/.test(videoId)||!Number.isFinite(time)||time<0)return null;const index=Math.floor(time/180);return {index,key:videoId+":section:"+index};}

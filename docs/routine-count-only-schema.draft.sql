@@ -62,7 +62,7 @@ grant execute on function public.routine_count_summary(date) to authenticated;
 -- duplicates recorded on an earlier day. No updates or per-tap writes.
 create function public.routine_count_append(p_rows jsonb)
 returns table(source text,unit_id text,study_date date)
-language plpgsql security invoker set search_path=pg_catalog as $
+language plpgsql security invoker set search_path=pg_catalog as $$
 declare u uuid:=auth.uid(); n integer;
 begin
  if u is null or jsonb_typeof(p_rows) is distinct from 'array' then raise exception 'Invalid count batch'; end if;
@@ -74,7 +74,7 @@ begin
  or jsonb_typeof(j->'source') is distinct from 'string'
  or jsonb_typeof(j->'unit_id') is distinct from 'string'
  or jsonb_typeof(j->'study_date') is distinct from 'string'
- or j->>'study_date' !~ '^\d{4}-\d{2}-\d{2}) then raise exception 'Invalid count row';end if;
+ or j->>'study_date' !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$') then raise exception 'Invalid count row';end if;
  if n<>(select count(distinct (j->>'source',j->>'unit_id')) from jsonb_array_elements(p_rows) j) then raise exception 'Duplicate batch identity';end if;
  insert into public.routine_count_receipts(user_id,source,unit_id,study_date)
  select u,j->>'source',j->>'unit_id',(j->>'study_date')::date from jsonb_array_elements(p_rows) j
@@ -82,14 +82,14 @@ begin
  return query select r.source,r.unit_id,r.study_date from public.routine_count_receipts r
  join jsonb_array_elements(p_rows) j on r.source=j->>'source' and r.unit_id=j->>'unit_id'
  where r.user_id=u;
-end $;
+end $$;
 revoke all on function public.routine_count_append(jsonb) from public,anon,authenticated;
 grant execute on function public.routine_count_append(jsonb) to authenticated;
 
 -- Read summary and pending reconciliation in one consistent statement. Match
 -- canonical completion IDs even if their true day precedes local replay.
 create function public.routine_count_sync_snapshot(p_day date,p_receipts jsonb,p_reviews uuid[],p_rescue uuid[])
-returns jsonb language plpgsql stable security invoker set search_path=pg_catalog as $
+returns jsonb language plpgsql stable security invoker set search_path=pg_catalog as $$
 declare u uuid:=auth.uid(); result jsonb;
 begin
  if u is null or p_day is null or p_day>(now() at time zone 'Asia/Singapore')::date
@@ -105,7 +105,7 @@ begin
   'targets',(select to_jsonb(t)-'user_id' from public.routine_count_targets t where t.user_id=u)
  ) into result;
  return result;
-end $;
+end $$;
 revoke all on function public.routine_count_sync_snapshot(date,jsonb,uuid[],uuid[]) from public,anon,authenticated;
 grant execute on function public.routine_count_sync_snapshot(date,jsonb,uuid[],uuid[]) to authenticated;
 commit;

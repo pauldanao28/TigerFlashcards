@@ -1,4 +1,5 @@
 "use client";
+import { recordRoutineCompletion } from "@/lib/routineCountClient";
 import SourceStudy from "@/components/SourceStudy";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -94,6 +95,8 @@ export default function ReaderView({ userId, onClose }: { userId: string; onClos
   // `resumeIdxRef` is the sentence index to jump to once a reopened passage is ready.
   const savedIdRef = useRef<string | null>(null);
   const [reviewMaterialId, setReviewMaterialId] = useState<string | null>(null);
+  const [routineFinish,setRoutineFinish]=useState<{id:string;message:string}|null>(null);
+  const routineBusy=useRef(false);
   const resumeIdxRef = useRef<number | null>(null);
 
   // `opts.notes` skips the AI annotate call entirely — used when reopening a saved
@@ -322,6 +325,7 @@ export default function ReaderView({ userId, onClose }: { userId: string; onClos
     <div className="fixed inset-0 z-[300] bg-slate-50 flex flex-col">
       {reviewMaterialId && <SourceStudy userId={userId} type="reader" materialId={reviewMaterialId} onClose={()=>setReviewMaterialId(null)}/>}
       {phase === "reading" && <button className="shrink-0 bg-indigo-50 text-indigo-700 py-2 text-sm font-bold" onClick={()=>{if(savedIdRef.current){stopReading();setReviewMaterialId(savedIdRef.current);}else window.alert("Please wait for this material to finish saving, then retry.");}}>Review Vocabulary</button>}
+      {phase === "reading"&&<div className="bg-white px-5 py-2 text-right shrink-0"><button type="button" onClick={async()=>{const id=savedIdRef.current;if(!id||routineBusy.current){setRoutineFinish({id:id??"",message:"Wait for the passage to finish saving."});return;}routineBusy.current=true;try{const added=await recordRoutineCompletion(userId,"reader",id);if(savedIdRef.current===id)setRoutineFinish({id,message:added?"Completion saved · awaiting sync":"Already recorded or unavailable"});}finally{routineBusy.current=false;}}} className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white">Finish reading</button>{routineFinish&&routineFinish.id===(savedIdRef.current??"")&&<span role="status" className="ml-2 text-xs text-slate-500">{routineFinish.message}</span>}</div>}
       {/* Header */}
       <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 bg-white shrink-0">
         <button
