@@ -52,7 +52,7 @@ export function createCountLane(account:string,isCurrent:()=>boolean){
    const revision=expected?expected.revision+1:1;
    if(!Number.isSafeInteger(revision))throw Error("Goal revision limit");
    const query=expected?client.from("routine_count_targets").update({...values,revision}).eq("user_id",account).eq("revision",expected.revision):client.from("routine_count_targets").insert({...values,user_id:account,revision});
-   const {data,error}=await query.select("revision,vocabulary,grammar,reading,listening,speaking").maybeSingle().abortSignal(signal);
+   const {data,error}=await query.select("revision,vocabulary,grammar,reading,listening,speaking").abortSignal(signal).maybeSingle();
    if(error||!data)throw error??Error("Goals changed on another device. Refresh and retry.");return parseTarget(data)!;
   });}
  };
