@@ -36,19 +36,25 @@ export function useWordMining(userId: string) {
   // Awaiting the in-flight fetch itself closes that race outright, rather than
   // relying on the caller happening to wait long enough before calling in.
   const deckIdPromiseRef = useRef<Promise<string | null> | null>(null);
+  const deckLookupFailedRef=useRef(false);
+  const miningAccountRef=useRef(userId);miningAccountRef.current=userId;
 
   useEffect(() => {
     if (!userId) return;
+    let cancelled=false;deckLookupFailedRef.current=false;
     deckIdPromiseRef.current = Promise.all([
       supabase.from("decks").select("id").eq("user_id", userId).eq("is_default", true).maybeSingle(),
       supabase.from("profiles").select("is_admin, blocked_words").eq("id", userId).maybeSingle(),
     ]).then(([deckRes, profileRes]) => {
       const id = deckRes.data?.id ?? null;
+      if(cancelled||miningAccountRef.current!==userId)return null;
+      deckLookupFailedRef.current=!!deckRes.error;
       setDeckId(id);
       setIsAdmin(!!profileRes.data?.is_admin);
       setBlocklist(profileRes.data?.blocked_words ?? []);
       return id;
-    });
+    }).catch(()=>{if(!cancelled)deckLookupFailedRef.current=true;return null;});
+    return()=>{cancelled=true;};
   }, [userId]);
 
   const {
@@ -70,6 +76,7 @@ export function useWordMining(userId: string) {
   // ── Deck status for highlighting ──
   const [wordStatus, setWordStatus] = useState<Map<string, { status: WordStatus; accuracy?: number }>>(new Map());
   const getWordStatus = (word: string): WordStatus => wordStatus.get(word)?.status ?? "new";
+  const getVerifiedWordStatus=(word:string):WordStatus|undefined=>wordStatus.get(word)?.status;
 
   const markKnown = (words: Iterable<string>) => {
     const list = [...words];
@@ -84,10 +91,12 @@ export function useWordMining(userId: string) {
   // Look up every kanji word in the text against the user's own deck (not just
   // master_cards — a word can exist there without this user ever having added it),
   // so new/weak words can be highlighted instead of treated the same as known ones.
-  const loadWordStatus = async (text: string) => {
+  const loadWordStatus = async (text: string,opts?:{strict?:boolean;isCurrent?:()=>boolean}) => {
+    const guard=()=>{if(opts?.strict&&(miningAccountRef.current!==userId||opts.isCurrent&&!opts.isCurrent()))throw new DOMException("Passage or account changed","AbortError");};
+    guard();
     // Same word units TappableText renders, so every highlighted word has a status.
     const words = [...new Set(splitTappableText(text).filter((p) => p.word).map((p) => p.text))];
-    if (words.length === 0) { setWordStatus(new Map()); return; }
+    if (words.length === 0) { guard();setWordStatus(new Map()); return; }
 
     // Dictionary form of each unit (難しかった → 難しい) from the server tokenizer — no AI.
     // If it fails, words are matched exactly as written.
@@ -95,7 +104,9 @@ export function useWordMining(userId: string) {
     try {
       const res = await authedFetch("/api/reader/forms", { method: "POST", body: JSON.stringify({ words }) });
       if (res.ok) forms = (await res.json()).forms ?? {};
-    } catch { /* exact matching only */ }
+      else if(opts?.strict)throw Error("Dictionary forms unavailable");
+    } catch(error) { if(opts?.strict)throw error; /* exact matching only */ }
+    guard();
 
     // Status per card text, for both the written form and the dictionary form.
     const statusByJapanese = new Map<string, { status: WordStatus; accuracy?: number }>();
@@ -106,28 +117,33 @@ export function useWordMining(userId: string) {
     // like "no deck" below and marked everything as not-in-deck, even words that
     // genuinely are.
     const resolvedDeckId = deckIdPromiseRef.current ? await deckIdPromiseRef.current : deckId;
+    guard();if(opts?.strict&&deckLookupFailedRef.current)throw Error("Deck status unavailable");
     // Chunked so long texts (full video transcripts) don't blow past PostgREST's URL limit.
     for (let i = 0; i < candidates.length; i += 100) {
       const chunk = candidates.slice(i, i + 100);
-      const { data: cards } = await supabase.from("master_cards").select("id, japanese").in("japanese", chunk);
+      const { data: cards,error:cardsError } = await supabase.from("master_cards").select("id, japanese").in("japanese", chunk);
+      guard();if(opts?.strict&&cardsError)throw cardsError;
       const cardIds = (cards ?? []).map((c) => c.id);
-      const { data: scores } = cardIds.length
+      const { data: scores,error:scoresError } = cardIds.length
         ? await supabase.from("user_scores").select("card_id, scores_json").eq("user_id", userId).in("card_id", cardIds)
-        : { data: [] as { card_id: string; scores_json: ScoresJson }[] };
+        : { data: [] as { card_id: string; scores_json: ScoresJson }[],error:null };
+      guard();if(opts?.strict&&scoresError)throw scoresError;
       const scoreByCardId = new Map((scores ?? []).map((s) => [s.card_id, s.scores_json as ScoresJson]));
 
       // A user_scores row existing isn't proof the word is in the deck — a card whose
       // deck_cards link was ever removed without its score row left it permanently
       // highlighted as "known" here even after it left the deck. Same bug class
       // useWordLookup's checkDeck fixes; deck membership is the actual source of truth.
-      const { data: links } = resolvedDeckId && cardIds.length
+      const { data: links,error:linksError } = resolvedDeckId && cardIds.length
         ? await supabase.from("deck_cards").select("card_id").eq("deck_id", resolvedDeckId).in("card_id", cardIds)
-        : { data: [] as { card_id: string }[] };
+        : { data: [] as { card_id: string }[],error:null };
+      guard();if(opts?.strict&&linksError)throw linksError;
       const linkedIds = new Set((links ?? []).map((l) => l.card_id));
 
       for (const card of cards ?? []) {
         const s = scoreByCardId.get(card.id);
-        if (!s || !linkedIds.has(card.id)) continue; // in the shared library but not in this user's deck
+        if (!linkedIds.has(card.id)) continue;
+        if(!s){if(opts?.strict)statusByJapanese.set(card.japanese,{status:"known"});continue;} // in the shared library but not in this user's deck
         statusByJapanese.set(card.japanese, deckStatusFromScores(s));
       }
     }
@@ -137,7 +153,7 @@ export function useWordMining(userId: string) {
       const form = forms[word];
       map.set(word, statusByJapanese.get(word) ?? (form ? statusByJapanese.get(form) : undefined) ?? { status: "new" });
     }
-    setWordStatus(map);
+    guard();setWordStatus(map);
   };
 
   // ── "Not in your deck" list ──
@@ -277,7 +293,7 @@ export function useWordMining(userId: string) {
     addedWords,
     addWord,
     queueWord,
-    getWordStatus,
+    getWordStatus,getVerifiedWordStatus,
     loadWordStatus,
     newWords: allNewWords,
     visibleNewWords,

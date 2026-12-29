@@ -86,24 +86,27 @@ export function speak(text: string, lang: "ja-JP" | "en-US" = "ja-JP") {
 // browsers, so the previous one is detached before it's cancelled.
 let currentUtter: SpeechSynthesisUtterance | null = null;
 
-export function speakSentence(text: string, { rate = 1, onEnd }: { rate?: number; onEnd?: () => void } = {}) {
-  if (typeof window === "undefined" || !window.speechSynthesis) return;
+export function speakSentence(text: string, { rate = 1, onEnd, onError, requireJapaneseVoice=false }: { rate?: number; onEnd?: () => void; onError?: () => void; requireJapaneseVoice?: boolean } = {}):boolean {
+  if (typeof window === "undefined" || !window.speechSynthesis || typeof SpeechSynthesisUtterance==="undefined") return false;
   const synth = window.speechSynthesis;
   stopSentence();
+  const voice = synth.getVoices().find((v) => requireJapaneseVoice?(/^ja(?:-|$)/i.test(v.lang)):v.lang === "ja-JP");
+  if(requireJapaneseVoice&&!voice)return false;
   synth.resume();
   const utter = new SpeechSynthesisUtterance(text);
   utter.lang = "ja-JP";
   utter.rate = rate;
-  const voice = synth.getVoices().find((v) => v.lang === "ja-JP");
   if (voice) utter.voice = voice;
   utter.onend = () => { if (currentUtter === utter) { currentUtter = null; onEnd?.(); } };
+  utter.onerror = () => { if (currentUtter===utter){currentUtter=null;onError?.();} };
   currentUtter = utter;
   synth.speak(utter);
+  return true;
 }
 
 export function stopSentence() {
   if (typeof window === "undefined" || !window.speechSynthesis) return;
-  if (currentUtter) currentUtter.onend = null;
+  if (currentUtter) {currentUtter.onend=null;currentUtter.onerror=null;}
   currentUtter = null;
   window.speechSynthesis.cancel();
 }

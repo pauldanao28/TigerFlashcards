@@ -144,8 +144,8 @@ export default function WordLookupSheet({
         <button
           onClick={async () => {
             if (!editWord) return;
-            await onAdd(editWord);
-            onClose();
+            const confirmed=await onAdd(editWord);
+            if(confirmed!==false)onClose();
           }}
           disabled={!editWord || adding || added}
           className="mt-3 w-full flex items-center justify-center gap-1.5 py-3 rounded-2xl text-xs font-black uppercase tracking-widest bg-indigo-600 text-white hover:bg-indigo-700 active:scale-95 transition-all disabled:opacity-40"
