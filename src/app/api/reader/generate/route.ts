@@ -2,6 +2,7 @@ import { GoogleGenerativeAI } from "@google/generative-ai";
 import { NextResponse } from "next/server";
 import { getAuthedUser } from "@/lib/apiAuth";
 import { checkAndRecordUsage } from "@/lib/rateLimit";
+import { parseReadAloudPassage, validMinutes } from "@/lib/readAloudSession";
 
 const genAI = new GoogleGenerativeAI(process.env.GOOGLE_GEMINI_API_KEY!);
 const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
@@ -29,12 +30,21 @@ Rules:
 - Output ONLY the passage text in Japanese. No title, no English translation, no furigana, no notes, no markdown.`;
 }
 
-async function tryGenerate(modelName: string, level: Level, topic: string | undefined): Promise<string> {
-  const model = genAI.getGenerativeModel({ model: modelName });
+function aloudPrompt(level: Level, minutes: number, topic: string | undefined): string {
+  return `Write one ORIGINAL, coherent Japanese reading passage for a JLPT ${level} learner about everyday life.
+Aim for approximately ${minutes} minute(s) of learner-paced oral reading, around ${minutes * 140} Japanese characters (flexible to suit this level).
+${topic ? `Suggested everyday topic: ${topic}` : "Choose a realistic daily-life situation."}
+Use natural, level-appropriate, useful vocabulary. No copyrighted excerpts.
+Provide a natural English translation/meaning of the ENTIRE passage, 4–8 useful vocabulary items with Japanese readings and English meanings, and 2–3 English comprehension questions with answers.
+Return only JSON with fields {"text":"Japanese passage","meaning":"English full passage meaning","vocabulary":[{"word":"日本語","reading":"にほんご","meaning":"Japanese"}],"questions":[{"question":"...","answer":"..."}]}.`;
+}
+
+async function tryGenerate(modelName: string, level: Level, topic: string | undefined, minutes?: number): Promise<string> {
+  const model = genAI.getGenerativeModel({ model: modelName, ...(minutes ? { generationConfig: { responseMimeType: "application/json" } } : {}) });
   let lastError: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const result = await model.generateContent(prompt(level, topic));
+      const result = await model.generateContent(minutes ? aloudPrompt(level, minutes, topic) : prompt(level, topic));
       return result.response.text();
     } catch (e) {
       lastError = e;
@@ -51,7 +61,11 @@ export async function POST(req: Request) {
   const user = await getAuthedUser(req);
   if (!user) return NextResponse.json({ error: "Sign in required" }, { status: 401 });
 
-  const { level, topic } = await req.json();
+  const { level, topic, mode, minutes, expectedUserId } = await req.json();
+  const aloud = mode === "read-aloud";
+  if (aloud && (!validMinutes(minutes) || expectedUserId !== user.id)) {
+    return NextResponse.json({ error: "Invalid duration or changed account. Reopen the exercise." }, { status: 400 });
+  }
   if (!LEVELS.includes(level)) {
     return NextResponse.json({ error: "level must be one of N5-N1" }, { status: 400 });
   }
@@ -68,15 +82,22 @@ export async function POST(req: Request) {
 
   let text: string;
   try {
-    text = await tryGenerate("gemini-2.5-flash-lite", level, cleanTopic);
+    text = await tryGenerate("gemini-2.5-flash-lite", level, cleanTopic, aloud ? minutes : undefined);
   } catch {
     try {
-      text = await tryGenerate("gemini-2.5-flash", level, cleanTopic);
+      text = await tryGenerate("gemini-2.5-flash", level, cleanTopic, aloud ? minutes : undefined);
     } catch (e) {
       console.error("Reader generate API error (both models failed):", e);
       return NextResponse.json({ error: "AI unavailable" }, { status: 500 });
     }
   }
 
+  if (aloud) {
+    try {
+      const passage = parseReadAloudPassage(JSON.parse(text));
+      if (passage) return NextResponse.json(passage);
+    } catch { /* Invalid structured response; no automatic second generation. */ }
+    return NextResponse.json({ error: "Invalid passage response. Please try again." }, { status: 502 });
+  }
   return NextResponse.json({ text: text.trim() });
 }
