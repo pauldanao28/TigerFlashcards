@@ -1,5 +1,6 @@
 "use client";
-import { X, Flag, Zap } from "lucide-react";
+import { X, Flag, Zap, MessageCircle } from "lucide-react";
+import RealLifeContexts from "@/components/RealLifeContexts";
 import CustomSelect from "@/components/CustomSelect";
 import { useState } from "react";
 import { SITUATION_TAGS, normalizeSituationTags, type CardType } from "@/lib/cardMetadata";
@@ -17,6 +18,7 @@ export default function CardDetailModal({ card, onClose, onMetadataSaved }: { ca
   const { user } = useAuth();
   const { showPrompt, showAlert } = useAppAlert();
   const t = translations.en;
+  const [practice, setPractice] = useState(false);
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [cardType, setCardType] = useState<CardType>(card.card_type ?? "vocabulary");
@@ -157,6 +159,12 @@ export default function CardDetailModal({ card, onClose, onMetadataSaved }: { ca
             <p className="text-slate-400 text-sm italic">No sentence example</p>
           )}
         </div>
+        {user && (card.card_type ?? "vocabulary") === "vocabulary" && (
+          practice ? <RealLifeContexts key={`${user.id}:${card.id}`} userId={user.id} cardId={card.id} defaultLevel={card.jlpt_level} /> :
+            <button type="button" onClick={() => setPractice(true)} className="w-full mb-4 flex items-center justify-center gap-2 rounded-xl bg-indigo-600 text-white font-bold text-sm py-3 active:scale-95 transition-all">
+              <MessageCircle size={16} /> Use in real life
+            </button>
+        )}
         <div className="grid grid-cols-2 gap-4 pt-4 border-t border-slate-100">
           <div>
             <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">
