@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createStudyReadGate,STUDY_DECK_TTL_MS,STUDY_RETENTION_TTL_MS,studyDeckScope,assertStudyReadCurrent,withStudyReadTimeout,readStudyPages,studyDeckMarkerKey,studyDeckSnapshotFresh } from "../src/lib/studyReadGate.ts";
+import { createStudyReadGate,STUDY_DECK_TTL_MS,STUDY_RETENTION_TTL_MS,studyDeckScope,assertStudyReadCurrent,withStudyReadTimeout,readStudyPages,studyDeckMarkerKey,studyDeckSnapshotFresh,signalStudyDeckMutation,STUDY_DECK_MUTATION_EVENT } from "../src/lib/studyReadGate.ts";
 
 test("closed Insights performs no aggregate; explicit opening, overlapping opens and TTL coalesce",()=>{
   let now=0,calls=0;const gate=createStudyReadGate(()=>now);
@@ -69,6 +69,17 @@ test("module deck freshness survives route remount only for exact account/deck a
   assert.equal(studyDeckSnapshotFresh(record,scope,"2",2000),false);
   assert.equal(studyDeckSnapshotFresh(record,scope,"1",1000+STUDY_DECK_TTL_MS),false);
 });
+test("explicit mutation dispatch remains available when localStorage write fails",()=>{
+  const beforeWindow=globalThis.window,beforeStorage=globalThis.localStorage;
+  let event;
+  try{
+    globalThis.window={dispatchEvent:e=>{event=e}};
+    globalThis.localStorage={setItem(){throw new Error("storage unavailable")}};
+    signalStudyDeckMutation("account");
+    assert.equal(event.type,STUDY_DECK_MUTATION_EVENT);
+    assert.equal(event.detail.userId,"account");
+  }finally{globalThis.window=beforeWindow;globalThis.localStorage=beforeStorage;}
+});
 test("Study wiring keeps writes, explicit fresh Insights, local queue merge, full deck and mutation invalidation",()=>{
   const app=readFileSync(new URL("../src/components/StudyView.tsx",import.meta.url),"utf8");
   const stats=readFileSync(new URL("../src/app/stats/page.tsx",import.meta.url),"utf8");
@@ -78,11 +89,13 @@ test("Study wiring keeps writes, explicit fresh Insights, local queue merge, ful
   const grade=app.slice(app.indexOf("const handleScore"),app.indexOf("// Add the dependencies used inside the function"));
   assert.ok(grade.includes("enqueueReview(user.id, currentCard.id, mode, isPass)"));
   assert.ok(grade.includes("flushReviewQueue(user.id)"));
-  assert.ok(grade.includes("upsertScoreOrQueue(user.id"));
+  assert.ok(grade.includes("beginGradeWrite(scoreScope,{user_id:user.id"));
+  assert.ok(app.includes("upsertScoreOrQueue(payload.user_id,payload,canSend)"));
   assert.ok(grade.includes("if(flushed>0)markRetentionDirty(user.id)"));
   assert.doesNotMatch(grade,/refreshReturnRetention\(/);
   assert.ok(app.includes("readStudyPages(fetchPage,signal,stillLive,PAGE_SIZE)"));
-  assert.ok(app.includes("gate.begin(scope,STUDY_DECK_TTL_MS,force)"));assert.ok(app.includes("studyDeckSnapshotFresh(_studyDeckFresh,scope,marker)"));
+  assert.ok(app.includes("gate.begin(scope,STUDY_DECK_TTL_MS,force)"));
+  assert.ok(app.includes("_studyScoreFence.deferIfPending(scope,force)"));assert.ok(app.includes("studyDeckSnapshotFresh(_studyDeckFresh,scope,marker)"));
   assert.ok(app.includes("readScoreQueue(user.id)"));
   assert.ok(app.includes("const fresh = flattened.find((c) => c.id === prev.id)"));
   assert.ok(app.includes("gate.invalidate(scope,true)"));

@@ -40,6 +40,7 @@ import AddWordsSheet from "@/components/AddWordsSheet";
 import { FlashcardData } from "@/lib/types";
 import { getRecentlyReviewedPeek } from "@/lib/recentlyReviewedPeek";
 import { upsertScoreOrQueue, flushScoreQueue, readScoreQueue } from "@/lib/offlineScoreQueue";
+import { createStudyScoreFence, type StudyScorePayload } from "@/lib/studyScoreFence";
 import { enqueueReview, flushReviewQueue, readReviewQueue } from "@/lib/offlineReviewQueue";
 import { useIsMiniViewport } from "@/lib/useMiniViewport";
 import { motion, AnimatePresence } from "framer-motion";
@@ -80,6 +81,14 @@ interface StudyCacheEntry {
 }
 let _studyCache: StudyCacheEntry | null = null;
 let _studyDeckFresh: StudyDeckFreshness | null = null;
+const _studyScoreFence=createStudyScoreFence();
+function overlayLocalScore(card:FlashcardData,scope:string|null):FlashcardData{
+  const local=scope?_studyScoreFence.latest(scope,card.id):undefined;
+  if(!local)return card;
+  return {...card,scores:local.scores_json as FlashcardData["scores"],last_reviewed_at:local.updated_at,
+    reflex_time_total_ms:local.reflex_time_total_ms??card.reflex_time_total_ms,
+    reflex_attempts:local.reflex_attempts??card.reflex_attempts};
+}
 
 // _studyCache alone only makes re-mounting the component instant *within the same
 // browser/app session* — it's a plain module variable, so a cold app restart (the
@@ -286,8 +295,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
   const cached = user ? getStudyCache(user.id) : null;
   const hasCachedData = !!cached && cached.cards.length > 0;
-  const [cards, setCards] = useState<FlashcardData[]>(() => cached?.cards ?? []);
-  const [currentCard, setCurrentCard] = useState<FlashcardData | null>(() => cached?.currentCard ?? null);
+  const [cards, setCards] = useState<FlashcardData[]>(() => cached?.cards.map(card=>overlayLocalScore(card,cached.deckId?studyDeckScope(cached.userId,cached.deckId):null)) ?? []);
+  const [currentCard, setCurrentCard] = useState<FlashcardData | null>(() => cached?.currentCard ? overlayLocalScore(cached.currentCard,cached.deckId?studyDeckScope(cached.userId,cached.deckId):null) : null);
   const [defaultDeckId, setDefaultDeckId] = useState<string | null>(() => cached?.deckId ?? null);
 
   const [dataLoading, setDataLoading] = useState(!hasCachedData);
@@ -304,7 +313,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   deckScopeRef.current=user?.id&&defaultDeckId&&renderedDeckOwner===user.id?studyDeckScope(user.id,defaultDeckId):null;
   const activeRef=useRef(active);activeRef.current=active;
   const lastMarker=useRef({userId:"",value:""}); 
-  const refreshDeckRef=useRef<()=>void>(()=>{});
+  const refreshDeckRef=useRef<(force?:boolean)=>void>(()=>{});
+  const scoreMountedRef=useRef(true);
+  useEffect(()=>{scoreMountedRef.current=true;return()=>{scoreMountedRef.current=false;};},[]);
   const completeDeckRef = useRef(cached ? { userId: cached.userId, deckId: cached.deckId } : null);
   const [aiLoading, setAiLoading] = useState(false); // AI Syncing
   const [hasLoadedOnce, setHasLoadedOnce] = useState(hasCachedData);
@@ -328,8 +339,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     completeDeckRef.current = { userId: user.id, deckId: saved.deckId };
     deckOwnerRef.current=user.id;
     setDefaultDeckId(saved.deckId);
-    setCards(saved.cards);
-    setCurrentCard(saved.currentCard ?? getNextPriorityCard(saved.cards, "jp"));
+    const restored=saved.cards.map(card=>overlayLocalScore(card,studyDeckScope(user.id,saved.deckId!)));
+    setCards(restored);
+    setCurrentCard(saved.currentCard ? overlayLocalScore(saved.currentCard,studyDeckScope(user.id,saved.deckId!)) : getNextPriorityCard(restored, "jp"));
     setHasLoadedOnce(true);
     setDataLoading(false);
   }, [user?.id]);
@@ -1031,7 +1043,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
     const runFlush = async () => {
       const [scores, reviews] = await Promise.all([
-        flushScoreQueue(user.id),
+        flushScoreQueue(user.id,()=>scoreMountedRef.current&&studyAccountRef.current===user.id),
         flushReviewQueue(user.id),
       ]);
       if(reviews.flushed>0)markRetentionDirty(user.id);
@@ -1072,6 +1084,24 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       deckReadGate.current.invalidate(currentScope,true);
     }
   }
+  function beginGradeWrite(scope:string,payload:StudyScorePayload){
+    const ticket=_studyScoreFence.begin(scope,payload);
+    // Abort any background read that may have observed the old score. A
+    // normal successful grade patches our complete local deck; do not expire
+    // its content TTL or re-fetch the entire deck unless a read was already due.
+    if(deckReadGate.current.cancel(scope))_studyScoreFence.deferIfPending(scope,true);
+    invalidateCardsTabSnapshot(payload.user_id);
+    const canSend=()=>scoreMountedRef.current&&studyAccountRef.current===payload.user_id;
+    void upsertScoreOrQueue(payload.user_id,payload,canSend).then(()=>{
+      if(canSend())setPendingSyncCount(readScoreQueue(payload.user_id).length+readReviewQueue(payload.user_id).length);
+    }).catch(error=>console.warn("Score write remains unverified:",error)).finally(()=>{
+      const deferred=_studyScoreFence.settle(ticket);
+      if(deferred.refresh){
+        if(_studyDeckFresh?.scope===scope)_studyDeckFresh=null;
+        if(canSend()&&deckScopeRef.current===scope&&activeRef.current)refreshDeckRef.current(deferred.force);
+      }
+    });
+  }
   const fetchInitialData = useCallback(async (force=false) => {
     if(user&&deckOwnerRef.current!==user.id&&defaultDeckId)return;
     if (!user || !defaultDeckId) {
@@ -1096,6 +1126,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     if(!navigator.onLine&&hasCompleteDeck)return;
     // Route remounts reuse the exact in-memory deck within the freshness window.
     if(!force&&hasCompleteDeck&&studyDeckSnapshotFresh(_studyDeckFresh,scope,marker))return;
+    if(_studyScoreFence.deferIfPending(scope,force))return;
     const ticket=gate.begin(scope,STUDY_DECK_TTL_MS,force);
     if(!ticket)return;
     const signal=ticket.controller.signal;
@@ -1158,7 +1189,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         (user ? readScoreQueue(user.id) : []).map((entry) => [entry.payload.card_id, entry.payload]),
       );
       return rows.filter((card) => !flaggedCardIds.has(card.id)).map((card: any) => {
-        const pending = pendingByCard.get(card.id);
+        const serverRow=card.user_scores?.[0];
+        const server=serverRow?{user_id:userId,card_id:card.id,scores_json:serverRow.scores_json,updated_at:serverRow.updated_at??"",
+          reflex_time_total_ms:serverRow.reflex_time_total_ms,reflex_attempts:serverRow.reflex_attempts}:undefined;
+        const pending=_studyScoreFence.resolve(scope,card.id,server,pendingByCard.get(card.id));
         return {
           ...card,
           added_to_deck_at: card.deck_cards?.[0]?.added_at ?? null,
@@ -1217,7 +1251,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       }else gate.finish(ticket,false);
     }
   }, [user?.id, defaultDeckId, hasOnboarded]);
-  refreshDeckRef.current=()=>void fetchInitialData();
+  refreshDeckRef.current=(force=false)=>void fetchInitialData(force);
 
   useEffect(() => {
     if (!active) return;
@@ -1239,8 +1273,15 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     const handleVisible = () => {
       if (document.visibilityState === "visible" && navigator.onLine) void fetchInitialData();
     };
-    const onMutation=(event:Event)=>{if((event as CustomEvent<{userId:string}>).detail?.userId===user?.id)void fetchInitialData();};
-    const onStorage=(event:StorageEvent)=>{if(user?.id&&event.key===studyDeckMarkerKey(user.id))void fetchInitialData();};
+    const onMutation=(event:Event)=>{
+      if(user?.id&&(event as CustomEvent<{userId:string}>).detail?.userId===user.id){
+        // The in-memory event is authoritative even when localStorage is unavailable.
+        invalidateDeckForAccount(user.id);void fetchInitialData(true);
+      }
+    };
+    const onStorage=(event:StorageEvent)=>{
+      if(user?.id&&event.key===studyDeckMarkerKey(user.id)){invalidateDeckForAccount(user.id);void fetchInitialData(true);}
+    };
     window.addEventListener("online", handleOnline);
     window.addEventListener("focus",handleVisible);
     window.addEventListener(STUDY_DECK_MUTATION_EVENT,onMutation);
@@ -1260,8 +1301,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     if (!user) return;
     const c = getStudyCache(user.id);
     if (c?.currentCard && !currentCardRef.current) {
-      setCurrentCard(c.currentCard);
-      currentCardRef.current = c.currentCard;
+      const restored=overlayLocalScore(c.currentCard,c.deckId?studyDeckScope(user.id,c.deckId):null);
+      setCurrentCard(restored);
+      currentCardRef.current = restored;
     }
   }, [user]);
 
@@ -1357,7 +1399,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   };
   const handleScore = useCallback(
     async (isPass: boolean) => {
-      if (!currentCard || !user || historyOpenRef.current) return;
+      if (!currentCard || !user || historyOpenRef.current || !deckScopeRef.current || studyAccountRef.current!==user.id) return;
+      const scoreScope=deckScopeRef.current;
       // Race guard against any double-fire of a grade for the same card within
       // milliseconds (e.g. a double-tap or a stray duplicate event) — a short
       // self-resetting window rather than a lock that could stick if some future
@@ -1371,7 +1414,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       // whether it was graded by swipe, button, or keyboard shortcut.
       if (showHints) {
         setShowHints(false);
-        localStorage.removeItem("show_first_timer_hint");
+        try{localStorage.removeItem("show_first_timer_hint");}catch{}
       }
 
       // Log today's miss — separate from the cumulative scores_json, so "what did I
@@ -1402,7 +1445,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
       // 1. Calculate Score Updates
       const mode = language === "jp" ? "jp_to_en" : "en_to_jp";
-      const s = currentCard.scores || {
+      const latestLocalScore=_studyScoreFence.latest(scoreScope,currentCard.id);
+      const s = (latestLocalScore?.scores_json as FlashcardData["scores"]|undefined) ?? currentCard.scores ?? {
         jp_to_en: { pass: 0, fail: 0, total: 0, percent: 0 },
         en_to_jp: { pass: 0, fail: 0, total: 0, percent: 0 },
       };
@@ -1501,15 +1545,18 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       const reflexPatch =
         reflexElapsedMs != null
           ? {
-              reflex_time_total_ms: (currentCard.reflex_time_total_ms ?? 0) + reflexElapsedMs,
-              reflex_attempts: (currentCard.reflex_attempts ?? 0) + 1,
+              reflex_time_total_ms: (latestLocalScore?.reflex_time_total_ms ?? currentCard.reflex_time_total_ms ?? 0) + reflexElapsedMs,
+              reflex_attempts: (latestLocalScore?.reflex_attempts ?? currentCard.reflex_attempts ?? 0) + 1,
             }
           : null;
+
+      const scoreTimestamp=new Date().toISOString();
+      beginGradeWrite(scoreScope,{user_id:user.id,card_id:currentCard.id,scores_json:newScores,updated_at:scoreTimestamp,...(reflexPatch??{})});
 
       // 5b. Update local card scores and recompute mastery from full deck
       {
         const updatedCards = cards.map((c) =>
-          c.id === currentCard.id ? { ...c, scores: newScores, last_reviewed_at: new Date().toISOString(), ...(reflexPatch ?? {}) } : c
+          c.id === currentCard.id ? { ...c, scores: newScores, last_reviewed_at: scoreTimestamp, ...(reflexPatch ?? {}) } : c
         );
         setCards(updatedCards);
         const modeKey = language === "jp" ? "jp_to_en" : "en_to_jp";
@@ -1536,7 +1583,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         }
         const prog = (dayRolled ? 0 : dailyProgress) + 1;
         setDailyProgress(prog);
-        localStorage.setItem("daily_progress_" + todaySg, String(prog));
+        try{localStorage.setItem("daily_progress_" + todaySg, String(prog));}catch{}
         // >= rather than === — if prog ever overshoots exactly DAILY_GOAL (a rapid
         // double-grade race reading stale state, or dailyProgress already past it
         // from some prior desync), an exact-match check would never fire again for
@@ -1598,7 +1645,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       }
 
       const updatedCards = cards.map((c) =>
-        c.id === currentCard.id ? { ...c, scores: newScores, last_reviewed_at: new Date().toISOString(), ...(reflexPatch ?? {}) } : c,
+        c.id === currentCard.id ? { ...c, scores: newScores, last_reviewed_at: scoreTimestamp, ...(reflexPatch ?? {}) } : c,
       );
 
       setCards(updatedCards);
@@ -1650,27 +1697,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       setCurrentCard(getNextPriorityCard(pool, language, currentCard.id));
       setIsFlipped(false);
 
-      // Database Sync (Upsert Score) — deliberately NOT awaited, and fired after
-      // the card has already advanced, not before: this used to sit earlier in the
-      // function with an await in front of it, meaning every single swipe waited
-      // on a full network round trip before the UI could move on. Fine on a fast
-      // connection, but right after the app resumes from being backgrounded —
-      // before the connection/auth session has finished re-establishing — that
-      // wait (now up to upsertScoreOrQueue's own 6s timeout, since offline support
-      // was added) made the app feel stuck on every grade. It's offline-safe
-      // regardless of when it's called (queues itself on failure — see
-      // offlineScoreQueue.ts), so there's nothing it needs to block the UI for.
-      invalidateDeckForAccount(user.id);
-    invalidateCardsTabSnapshot(user.id);
-    upsertScoreOrQueue(user.id, {
-        user_id: user.id,
-        card_id: currentCard.id,
-        scores_json: newScores,
-        updated_at: new Date().toISOString(),
-        ...(reflexPatch ?? {}),
-      }).then(() => setPendingSyncCount(
-        readScoreQueue(user.id).length + readReviewQueue(user.id).length,
-      ));
+      // The fenced score write was scheduled above; every grade is also
+      // retained independently in the unchanged review-event queue.
     },
     [
       currentCard,
@@ -1816,13 +1844,15 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // and immediately seeds a high-confidence score in both directions so it
   // doesn't clutter the priority queue for words the user already knows.
   const handleAlreadyKnow = useCallback(async () => {
-    if (!currentCard || !user) return;
+    if (!currentCard || !user || !deckScopeRef.current || studyAccountRef.current!==user.id || historyOpenRef.current) return;
+    const scoreScope=deckScopeRef.current;
+    const latestLocalScore=_studyScoreFence.latest(scoreScope,currentCard.id)?.scores_json as FlashcardData["scores"]|undefined;
 
     // Refuse if the card has any prior attempts in either direction — scores
     // may have been empty when the card first rendered (still loading) even
     // though isNewCard looked true in the UI.
-    const existingJp = currentCard.scores?.jp_to_en?.total ?? 0;
-    const existingEn = currentCard.scores?.en_to_jp?.total ?? 0;
+    const existingJp = (latestLocalScore??currentCard.scores)?.jp_to_en?.total ?? 0;
+    const existingEn = (latestLocalScore??currentCard.scores)?.en_to_jp?.total ?? 0;
     if (existingJp > 0 || existingEn > 0) return;
 
     const now = Date.now();
@@ -1832,14 +1862,16 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
     if (showHints) {
       setShowHints(false);
-      localStorage.removeItem("show_first_timer_hint");
+      try{localStorage.removeItem("show_first_timer_hint");}catch{}
     }
 
     const knownStats = { pass: MASTERY_MIN_TRIES, fail: 0, total: MASTERY_MIN_TRIES, percent: 100 };
     const newScores = { jp_to_en: knownStats, en_to_jp: knownStats };
+    const scoreTimestamp=new Date().toISOString();
+    beginGradeWrite(scoreScope,{user_id:user.id,card_id:currentCard.id,scores_json:newScores,updated_at:scoreTimestamp});
 
     const updatedCards = cards.map((c) =>
-      c.id === currentCard.id ? { ...c, scores: newScores, last_reviewed_at: new Date().toISOString() } : c,
+      c.id === currentCard.id ? { ...c, scores: newScores, last_reviewed_at: scoreTimestamp } : c,
     );
     setCards(updatedCards);
     setSessionNewMastered((prev) => prev + 1);
@@ -1872,18 +1904,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     setCurrentCard(getNextPriorityCard(pool, language, currentCard.id));
     setIsFlipped(false);
 
-    // Database Sync (Upsert Score) — not awaited, fired after the card has
-    // already advanced. Same reasoning as handleScore: offline-safe regardless
-    // of when it's called, so it shouldn't block the swipe UI on a slow/
-    // re-establishing connection (e.g. right after the app resumes from background).
-    invalidateDeckForAccount(user.id);
-    invalidateCardsTabSnapshot(user.id);
-    upsertScoreOrQueue(user.id, {
-      user_id: user.id,
-      card_id: currentCard.id,
-      scores_json: newScores,
-      updated_at: new Date().toISOString(),
-    }).then(({ pendingCount }) => setPendingSyncCount(pendingCount));
+    // Fenced score write was scheduled before the optimistic card update.
   }, [currentCard, user, cards, language, jlptFilters, posFilters, inStatusFilter, showHints, setCardMasteryToast, masteredToday]);
 
   // Rolling cap: starring a 31st word bumps whichever one has been starred longest,

@@ -25,7 +25,7 @@ export function createStudyReadGate(now=Date.now){
       return true;
     },
     invalidate(key:string,abort=false){if(scope===key){revision++;if(abort)cancel();}},
-    cancel(key?:string){if(!key||scope===key)cancel();},
+    cancel(key?:string){if(!key||scope===key){const wasActive=!!active;cancel();return wasActive;}return false;},
   };
 }
 
