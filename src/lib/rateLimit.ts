@@ -16,6 +16,7 @@ interface RateLimitResult {
   allowed: boolean;
   limit: number;
   used: number;
+  unavailable?: boolean;
 }
 
 // Atomically records usage and reports whether this request should be allowed.
@@ -26,7 +27,8 @@ interface RateLimitResult {
 export async function checkAndRecordUsage(
   userId: string,
   endpoint: AiEndpoint,
-  amount: number = 1
+  amount: number = 1,
+  options: { failClosed?: boolean } = {}
 ): Promise<RateLimitResult> {
   const { data: profile } = await supabaseAdmin
     .from("profiles")
@@ -47,10 +49,16 @@ export async function checkAndRecordUsage(
   });
 
   if (error) {
-    // Fail open on infra hiccups — a DB error shouldn't take down the whole
-    // feature, but log it so a persistent failure gets noticed.
     console.error(`[rateLimit] increment_ai_usage failed for ${endpoint}:`, error.message);
+    // Strict callers must not reach paid AI when usage could not be recorded.
+    // All existing callers retain the prior fail-open policy.
+    if (options.failClosed) return { allowed: false, limit, used: 0, unavailable: true };
     return { allowed: true, limit, used: 0 };
+  }
+
+  if (options.failClosed && (typeof data !== "number" || !Number.isSafeInteger(data) || data < amount)) {
+    console.error(`[rateLimit] increment_ai_usage returned invalid usage for ${endpoint}`);
+    return { allowed: false, limit, used: 0, unavailable: true };
   }
 
   const used = data as number;
