@@ -46,7 +46,7 @@ export default function TappableText({
   text: string;
   keyPrefix: string;
   onWordTap: WordTapHandler;
-  getStatus?: (word: string) => WordStatus;
+  getStatus?: (word: string) => WordStatus | undefined;
 }) {
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const pieces = splitTappableText(text);

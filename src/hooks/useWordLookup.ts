@@ -47,20 +47,27 @@ function extractWord(text: string): string {
  * definition (or compounds, for a single kanji) plus whether the word is in the user's
  * deck and how well they know it. Editing the word re-runs both lookups, debounced.
  */
-export function useWordLookup(userId: string | null | undefined) {
+export function useWordLookup(userId: string | null | undefined, strictStatus=false) {
   const [lookup, setLookup] = useState<WordLookup | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const accountRef=useRef(userId);accountRef.current=userId;
+  const lookupMounted=useRef(true);
+  const deckPromiseRef=useRef<{userId:string;promise:Promise<{id:string|null;failed:boolean}>}|null>(null);
 
   // Needed to confirm actual deck membership (see checkDeck below) — fetched once,
   // lazily, same minimal pattern useWordMining already uses for the same id.
   const [deckId, setDeckId] = useState<string | null>(null);
   useEffect(() => {
     if (!userId) return;
-    supabase.from("decks").select("id").eq("user_id", userId).eq("is_default", true).maybeSingle()
-      .then(({ data }) => setDeckId(data?.id ?? null));
+    let cancelled=false;
+    const promise=Promise.resolve(supabase.from("decks").select("id").eq("user_id", userId).eq("is_default", true).maybeSingle()).then(({data,error})=>{
+      const id=data?.id??null;if(!cancelled&&accountRef.current===userId)setDeckId(id);return {id,failed:!!error};
+    }).catch(()=>({id:null,failed:true}));
+    deckPromiseRef.current={userId,promise};
+    return()=>{cancelled=true;};
   }, [userId]);
 
-  useEffect(() => () => { if (debounceRef.current) clearTimeout(debounceRef.current); }, []);
+  useEffect(()=>{lookupMounted.current=true;return()=>{lookupMounted.current=false;if(debounceRef.current)clearTimeout(debounceRef.current);};},[]);
 
   // Results are dropped if the user has since moved on to a different word.
   const patch = (word: string, fields: Partial<WordLookup>) =>
@@ -71,18 +78,28 @@ export function useWordLookup(userId: string | null | undefined) {
   // partial failure, a one-off data edit) left the two out of sync, and this card
   // then permanently showed as "already added"/"Weak" on every future lookup even
   // though it had been removed. Deck membership is the actual source of truth.
-  const checkDeck = useCallback(async (word: string) => {
-    const { data: card } = await supabase.from("master_cards").select("id").eq("japanese", word).maybeSingle();
-    if (!card || !deckId) { patch(word, { deckStatus: "new", deckAccuracy: undefined }); return; }
-    const { data: link } = await supabase.from("deck_cards").select("card_id").eq("deck_id", deckId).eq("card_id", card.id).maybeSingle();
-    if (!link) { patch(word, { deckStatus: "new", deckAccuracy: undefined }); return; }
-    const { data: score } = userId
-      ? await supabase.from("user_scores").select("scores_json").eq("user_id", userId).eq("card_id", card.id).maybeSingle()
-      : { data: null };
-    if (!score) { patch(word, { deckStatus: "new", deckAccuracy: undefined }); return; }
-    const { status, accuracy } = deckStatusFromScores((score.scores_json ?? {}) as ScoresJson);
-    patch(word, { deckStatus: status, deckAccuracy: accuracy });
-  }, [userId, deckId]);
+  const checkDeck=useCallback(async(word:string)=>{
+    const current=()=>lookupMounted.current&&accountRef.current===userId;
+    try{
+      const request=deckPromiseRef.current;
+      const resolved=strictStatus&&userId&&request?.userId===userId?await request.promise:null;
+      if(!current()||strictStatus&&(!resolved||resolved.failed))return;
+      const actualDeck=resolved?resolved.id:deckId;
+      const {data:card,error:cardError}=await supabase.from("master_cards").select("id").eq("japanese",word).maybeSingle();
+      if(!current()||strictStatus&&cardError)return;
+      if(!card||!actualDeck){patch(word,{deckStatus:"new",deckAccuracy:undefined});return;}
+      const {data:link,error:linkError}=await supabase.from("deck_cards").select("card_id").eq("deck_id",actualDeck).eq("card_id",card.id).maybeSingle();
+      if(!current()||strictStatus&&linkError)return;
+      if(!link){patch(word,{deckStatus:"new",deckAccuracy:undefined});return;}
+      const {data:score,error:scoreError}=userId
+        ?await supabase.from("user_scores").select("scores_json").eq("user_id",userId).eq("card_id",card.id).maybeSingle()
+        :{data:null,error:null};
+      if(!current()||strictStatus&&scoreError)return;
+      if(!score){patch(word,{deckStatus:strictStatus?"known":"new",deckAccuracy:undefined});return;}
+      const {status,accuracy}=deckStatusFromScores((score.scores_json??{}) as ScoresJson);
+      patch(word,{deckStatus:status,deckAccuracy:accuracy});
+    }catch{/* failed lookup remains neutral, never falsely "new" */}
+  },[userId,deckId,strictStatus]);
 
   const fetchJisho = useCallback((word: string, allowCompounds: boolean) => {
     const isSingleKanji = allowCompounds && word.length === 1 && kanjiRe.test(word);
@@ -118,7 +135,7 @@ export function useWordLookup(userId: string | null | undefined) {
 
   /** The user edited the word in the sheet — re-run both lookups once they pause typing. */
   const setEditWord = useCallback((value: string) => {
-    setLookup((prev) => (prev ? { ...prev, editWord: value } : prev));
+    setLookup((prev) => (prev ? { ...prev, editWord: value,...(strictStatus?{deckStatus:undefined,deckAccuracy:undefined}:{}) } : prev));
     if (debounceRef.current) clearTimeout(debounceRef.current);
     const word = value.trim();
     if (!word || !kanjiRe.test(word)) return;
@@ -129,7 +146,7 @@ export function useWordLookup(userId: string | null | undefined) {
       checkDeck(word);
       fetchJisho(word, false);
     }, 2000);
-  }, [checkDeck, fetchJisho]);
+  }, [checkDeck, fetchJisho,strictStatus]);
 
   const closeLookup = useCallback(() => {
     if (debounceRef.current) clearTimeout(debounceRef.current);

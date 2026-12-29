@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { BookOpen, Check, RotateCcw, X } from "lucide-react";
 import CustomSelect from "@/components/CustomSelect";
+import ReadAloudShadowing from "@/components/ReadAloudShadowing";
 import { authedFetch } from "@/lib/authedFetch";
 import { useAppAlert } from "@/context/AlertContext";
 import { READ_LEVELS, parseReadAloudPassage, READ_ALOUD_SHELF_CAP, readAloudPassageKey, type SavedReadAloud } from "@/lib/readAloudSession";
@@ -19,6 +20,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const sync=useReadAloudSync(userId),{view}=sync;
   const snapshot=syncSnapshot(view.state),session=snapshot.active,shelf=snapshot.shelf;
   const [showShelf,setShowShelf]=useState(false);
+  const [shadowIdentity,setShadowIdentity]=useState<string|null>(null);
   const [shelfMessage,setShelfMessage]=useState("");
   const pending=useRef<AbortController|null>(null);
   const alive=useRef(true),closing=useRef(false),localOps=useRef(new Set<Promise<boolean>>());
@@ -40,6 +42,9 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const {showConfirm}=useAppAlert();
   const ready=view.ready&&!view.blocked&&view.status!=="review"&&(view.status!=="error"||!!view.state.active||view.state.shelf.length>0);
   const activeId=view.state.active;
+  const activeEpoch=activeId?view.state.passages[activeId]?.epoch:null;
+  const identity=activeId&&activeEpoch?JSON.stringify([userId,activeId,activeEpoch]):null;
+  useEffect(()=>{if(shadowIdentity&&(!ready||shadowIdentity!==identity))setShadowIdentity(null);},[shadowIdentity,identity,ready]);
   useEffect(()=>{setShowMeaning(false);setTopic("");if(session){setLevel(session.level);setMinutes(session.minutes);setTarget(session.target);}},[activeId]);
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;pending.current?.abort();pending.current=null;}},[]);
   useEffect(()=>{if(!view.ready&&pending.current){pending.current.abort();pending.current=null;setGenerating(false);}},[view.ready]);
@@ -110,6 +115,16 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     const p=observe(current());if(p&&ready&&await mutate({kind:"understood",id:p.id,epoch:p.epoch}))setShowMeaning(false);
   }
   function repeat(){const p=observe(current());if(p&&ready&&p.understood&&p.completed<p.target)void mutate({kind:"repeat",id:p.id,epoch:p.epoch});}
+  function shadowCurrent(expected:string){
+    const latest=sync.latest.current,p=observe(latest.state);
+    return alive.current&&!closing.current&&latest.ready&&!latest.blocked&&latest.status!=="review"&&!!p&&p.understood&&JSON.stringify([userId,p.id,p.epoch])===expected;
+  }
+  async function completeShadowPass(expected:string){
+    if(!shadowCurrent(expected))return false;
+    const p=observe(current());if(!p||p.completed>=p.target)return false;
+    // The one existing synced repetition intent, only after every sentence.
+    return mutate({kind:"repeat",id:p.id,epoch:p.epoch});
+  }
   function changeTarget(value:string){const p=observe(current()),amount=Number(value);if(p&&ready)void mutate({kind:"target",id:p.id,epoch:p.epoch,target:amount});else setTarget(amount);}
   async function close(){
     if(closing.current||generating)return;
@@ -232,6 +247,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
           {finished ? <div role="status" className="text-center"><Check className="mx-auto text-emerald-600"/><h3 className="font-black text-slate-900">Repeat goal complete!</h3><p className="text-sm text-slate-600">Great work. You can increase your goal or restart the same passage.</p><button type="button" onClick={restart} disabled={!ready} className="mt-3 rounded-xl border px-3 py-2 text-sm font-bold text-indigo-700">Restart counter</button></div> : <>
             <p className="text-sm text-slate-600">Read the entire passage aloud, then tap once when finished. Repeat the same passage.</p>
             <button type="button" onClick={repeat} className={primary} disabled={!ready}>Finished reading once</button>
+            <button type="button" onClick={()=>{if(identity&&shadowCurrent(identity))setShadowIdentity(identity);}} disabled={!ready||!identity} className="w-full rounded-xl border border-indigo-200 bg-indigo-50 p-3 text-sm font-bold text-indigo-700 disabled:opacity-40">Shadowing · sentence by sentence</button>
           </>}
           <button type="button" onClick={() => setShowMeaning(v => !v)} className="w-full rounded-xl border p-3 text-sm font-bold text-indigo-700"><BookOpen size={16} className="inline mr-2"/>{showMeaning ? "Hide study notes" : "Review meaning and vocabulary"}</button>
         </section>}
@@ -240,6 +256,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
       </div>}
 
       {error && <p role="alert" className="mt-4 text-sm text-rose-700">{error}</p>}
+      {ready&&session?.understood&&identity&&shadowIdentity===identity&&<ReadAloudShadowing key={identity} userId={userId} identity={identity} session={session} enabled={ready} isCurrent={()=>shadowCurrent(identity)} onComplete={()=>completeShadowPass(identity)} onExit={()=>setShadowIdentity(null)}/>}
     </div>
   </div>;
 }
