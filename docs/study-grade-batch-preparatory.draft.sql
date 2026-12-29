@@ -105,8 +105,8 @@ declare
  u uuid:=auth.uid(); mode_row flash_study_batch_private.account_mode%rowtype;
  mem flash_study_batch_private.membership_epoch%rowtype; epoch flash_study_batch_private.score_epoch%rowtype;
  prior flash_study_batch_private.grade_receipts%rowtype; sc public.user_scores%rowtype;
- e jsonb;a jsonb;fp text;id uuid;cid uuid;did uuid;devid uuid;seqno bigint;me uuid;se uuid;
- outcome text;why text;direction text;passed boolean;times timestamptz;prev timestamptz;rx bigint;
+ e jsonb;a jsonb;fp text;v_event_id uuid;cid uuid;did uuid;devid uuid;seqno bigint;me uuid;se uuid;
+ v_outcome text;why text;v_direction text;v_passed boolean;times timestamptz;prev timestamptz;rx bigint;
  jp jsonb;en jsonb;oldstat jsonb;updated jsonb;pass_count bigint;fail_count bigint;total_count bigint;
  new_reflex bigint;new_attempts integer;new_updated timestamptz;
  receipts jsonb:='[]';scores jsonb:='[]';score_ids uuid[]:='{}';seen uuid[]:='{}';
@@ -117,15 +117,15 @@ begin
  -- Entire malformed batch fails before data mutation. No foreign account IDs.
  for e in select value from jsonb_array_elements(p_events) loop
   if not flash_study_batch_private.event_valid(e,u,now()) then raise exception 'Invalid grade event';end if;
-  id:=(e->>'eventId')::uuid;if id=any(seen) then raise exception 'Duplicate batch UUID';end if;seen:=array_append(seen,id);
+  v_event_id:=(e->>'eventId')::uuid;if v_event_id=any(seen) then raise exception 'Duplicate batch UUID';end if;seen:=array_append(seen,v_event_id);
  end loop;
  select * into mode_row from flash_study_batch_private.account_mode where user_id=u for update;
  if not found or mode_row.mode<>'batch' or mode_row.legacy_drained_at is null or mode_row.boundary_verified_at is null or coalesce(length(mode_row.boundary_revision),0)=0 then raise exception 'Study batch not activated';end if;
  for e in select value from jsonb_array_elements(p_events) loop
-  id:=(e->>'eventId')::uuid;cid:=(e->>'cardId')::uuid;did:=(e->>'deckId')::uuid;devid:=(e->>'deviceId')::uuid;
+  v_event_id:=(e->>'eventId')::uuid;cid:=(e->>'cardId')::uuid;did:=(e->>'deckId')::uuid;devid:=(e->>'deviceId')::uuid;
   seqno:=(e->>'seq')::bigint;me:=(e->>'membershipEpoch')::uuid;se:=(e->>'scoreEpoch')::uuid;
   fp:=flash_study_batch_private.fingerprint(e);a:=e->'action';times:=(e->>'reviewedAt')::timestamptz;
-  why:=null;outcome:=null;
+  why:=null;v_outcome:=null;
   -- The actual owned deck/membership row is locked against removal/transfer.
   perform 1 from public.decks d where d.id=did and d.user_id=u for update;
   if not found then why:='Deck ownership changed';end if;
@@ -151,33 +151,33 @@ begin
    if not found then why:='Canonical score missing';end if;
   end if;
   if why is null then
-   select * into prior from flash_study_batch_private.grade_receipts where user_id=u and event_id=id;
+   select * into prior from flash_study_batch_private.grade_receipts where user_id=u and event_id=v_event_id;
    if found then
     if prior.payload is distinct from e or prior.fingerprint<>fp then why:='Same UUID has a different payload';
     elsif prior.mode_epoch<>mode_row.mode_epoch or prior.membership_epoch<>me or prior.score_epoch<>se then why:='Generation changed since receipt';
-    else outcome:='duplicate';end if;
+    else v_outcome:='duplicate';end if;
    elsif exists(select 1 from flash_study_batch_private.grade_receipts where user_id=u and device_id=devid and seq=seqno) then why:='Device sequence already used';
-   elsif exists(select 1 from public.study_review_events where user_id=u and client_event_id=id) then why:='Legacy review UUID without grade receipt; reconcile explicitly';end if;
+   elsif exists(select 1 from public.study_review_events where user_id=u and client_event_id=v_event_id) then why:='Legacy review UUID without grade receipt; reconcile explicitly';end if;
   end if;
   if why is null then
    jp:=sc.scores_json->'jp_to_en';en:=sc.scores_json->'en_to_jp';
    if not flash_study_batch_private.stats_valid(jp) or not flash_study_batch_private.stats_valid(en)
      or sc.reflex_time_total_ms not between 0 and 9007199254740991 or sc.reflex_attempts<0 then why:='Canonical score requires reconciliation';end if;
   end if;
-  if why is null and outcome is null then
-   if a->>'kind'='known_seed' and ((jp->>'total')::bigint>0 or (en->>'total')::bigint>0) then outcome:='already-reviewed';
+  if why is null and v_outcome is null then
+   if a->>'kind'='known_seed' and ((jp->>'total')::bigint>0 or (en->>'total')::bigint>0) then v_outcome:='already-reviewed';
    else
     if epoch.revision>=9007199254740991 then raise exception 'Grade revision exhausted';end if;
     new_reflex:=sc.reflex_time_total_ms;new_attempts:=sc.reflex_attempts;new_updated:=greatest(sc.updated_at,times);
     if a->>'kind'='known_seed' then
      updated:=jsonb_set(jsonb_set(sc.scores_json,'{jp_to_en}',jp||jsonb_build_object('pass',5,'fail',0,'total',5,'percent',100)),'{en_to_jp}',en||jsonb_build_object('pass',5,'fail',0,'total',5,'percent',100));
     else
-     direction:=a->>'direction';passed:=(a->>'passed')::boolean;oldstat:=sc.scores_json->direction;
-     pass_count:=(oldstat->>'pass')::bigint+case when passed then 1 else 0 end;
-     fail_count:=(oldstat->>'fail')::bigint+case when passed then 0 else 1 end;
+     v_direction:=a->>'direction';v_passed:=(a->>'passed')::boolean;oldstat:=sc.scores_json->v_direction;
+     pass_count:=(oldstat->>'pass')::bigint+case when v_passed then 1 else 0 end;
+     fail_count:=(oldstat->>'fail')::bigint+case when v_passed then 0 else 1 end;
      total_count:=(oldstat->>'total')::bigint+1;
      if total_count>9007199254740991 then raise exception 'Grade counters exhausted';end if;
-     updated:=jsonb_set(sc.scores_json,array[direction],oldstat||jsonb_build_object('pass',pass_count,'fail',fail_count,'total',total_count,'percent',round(pass_count::numeric*100/total_count)));
+     updated:=jsonb_set(sc.scores_json,array[v_direction],oldstat||jsonb_build_object('pass',pass_count,'fail',fail_count,'total',total_count,'percent',round(pass_count::numeric*100/total_count)));
      if a ? 'reflexMs' then
       rx:=(a->>'reflexMs')::bigint;
       if rx>9007199254740991-new_reflex or new_attempts>=2147483647 then raise exception 'Reflex counters exhausted';end if;
@@ -187,20 +187,20 @@ begin
      -- timestamp rule, no retrospective neighbor rewrite, no streak award here.
      select max(reviewed_at) into prev from public.study_review_events where user_id=u and card_id=cid and reviewed_at<times;
      insert into public.study_review_events(user_id,card_id,direction,passed,reviewed_at,previous_reviewed_at,client_event_id)
-       values(u,cid,direction,passed,times,prev,id);
+       values(u,cid,v_direction,v_passed,times,prev,v_event_id);
     end if;
     -- Preserve priority/prioritized_at, last_reviewed_at and unrelated fields.
     update public.user_scores set scores_json=updated,reflex_time_total_ms=new_reflex,reflex_attempts=new_attempts,updated_at=new_updated where user_id=u and card_id=cid;
     update flash_study_batch_private.score_epoch set revision=revision+1 where user_id=u and card_id=cid;
-    outcome:='accepted';
+    v_outcome:='accepted';
    end if;
    insert into flash_study_batch_private.grade_receipts(user_id,event_id,device_id,seq,deck_id,card_id,mode_epoch,membership_epoch,score_epoch,payload,fingerprint,outcome)
-    values(u,id,devid,seqno,did,cid,mode_row.mode_epoch,me,se,e,fp,outcome);
+    values(u,v_event_id,devid,seqno,did,cid,mode_row.mode_epoch,me,se,e,fp,v_outcome);
   end if;
   if why is not null then
-   receipts:=receipts||jsonb_build_array(jsonb_build_object('eventId',id::text,'cardId',cid::text,'fingerprint',fp,'outcome','conflict','reason',why));
+   receipts:=receipts||jsonb_build_array(jsonb_build_object('eventId',v_event_id::text,'cardId',cid::text,'fingerprint',fp,'outcome','conflict','reason',why));
   else
-   receipts:=receipts||jsonb_build_array(jsonb_build_object('eventId',id::text,'cardId',cid::text,'fingerprint',fp,'outcome',outcome));
+   receipts:=receipts||jsonb_build_array(jsonb_build_object('eventId',v_event_id::text,'cardId',cid::text,'fingerprint',fp,'outcome',v_outcome));
    if not(cid=any(score_ids)) then score_ids:=array_append(score_ids,cid);end if;
   end if;
  end loop;
