@@ -1,10 +1,17 @@
 "use client";
-import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { createRoutineTracker, emptyRoutineSnapshot, type RoutineTracker } from "@/lib/routineTracker";
-import type { RoutineMode, RoutineSkill } from "@/lib/routineActiveTime";
+import { routineJournalPrefix, validRoutineSession, type RoutineMode, type RoutineSkill, type RoutineSession } from "@/lib/routineActiveTime";
+import { createRoutineSyncCoordinator, type RoutineSyncCoordinator } from "@/lib/routineSyncCoordinator";
+import { mutateRoutineDay, mutateRoutineSettings, readRoutineDays } from "@/lib/routineSyncOutbox";
+import { normalizeMinutes, queueRoutineDay, queueRoutineSettings, resolveRoutineSettings, type RoutineMinutes, type SettingsRecord } from "@/lib/routineSyncModel";
+import { createRoutineSyncTransport } from "@/lib/routineSyncSupabase";
+import { supabase } from "@/lib/supabase";
 
 const RoutineContext=createContext<RoutineTracker|null>(null);
+const PlanContext=createContext<{record:SettingsRecord|null;save:(minutes:RoutineMinutes)=>Promise<void>;resolve:(choice:"local"|"cloud")=>Promise<void>}|null>(null);
+export const useRoutinePlanSync=()=>useContext(PlanContext);
 const noSubscribe=()=>()=>{};
 const empty=()=>emptyRoutineSnapshot;
 export function useRoutineSnapshot(){
@@ -36,14 +43,55 @@ function TimerControl({token,account}:{token:string;account:string}){
   </div>;
 }
 export function RoutineTimeProvider({children}:{children:ReactNode}){
-  const {user,loading}=useAuth();
+  const {user,loading,getReadAccessToken}=useAuth();
+  const coordinator=useRef<RoutineSyncCoordinator|null>(null),accountRef=useRef<string|null>(null),localWrites=useRef(new Set<Promise<unknown>>());
+  const [record,setRecord]=useState<SettingsRecord|null>(null);
   const instance=useRef<RoutineTracker|null>(null);
   if(!instance.current)instance.current=createRoutineTracker({
     clock:()=>({mono:performance.now(),wall:Date.now()}),foreground:()=>typeof document!=="undefined"&&document.visibilityState==="visible"&&document.hasFocus(),
     storage:()=>localStorage,id:()=>crypto.randomUUID(),
+    onCheckpoint:(uid,day,row)=>{
+      const task=mutateRoutineDay(uid,day,old=>queueRoutineDay(old,row)).then(result=>{
+        if(accountRef.current===uid)instance.current?.ingestCloud(uid,day,result.confirmed?.sessions??[],result.pending);
+      }).catch(()=>{instance.current?.setCloudStatus(uid,"error");});
+      localWrites.current.add(task);void task.finally(()=>localWrites.current.delete(task));
+    },
   });
   const tracker=instance.current;
-  useLayoutEffect(()=>{tracker.setAccount(loading?null:user?.id??null);},[tracker,user?.id,loading]);
+  useLayoutEffect(()=>{const uid=loading?null:user?.id??null;accountRef.current=uid;tracker.setAccount(uid);},[tracker,user?.id,loading]);
+  useEffect(()=>{
+    const uid=loading?null:user?.id??null;setRecord(null);if(!uid)return;
+    const abort=new AbortController();let verified=false,instanceSync:RoutineSyncCoordinator|null=null;
+    const live=()=>verified&&!abort.signal.aborted&&accountRef.current===uid;
+    const revoke=()=>{verified=false;abort.abort();instanceSync?.close();if(coordinator.current===instanceSync)coordinator.current=null;};
+    const {data:{subscription}}=supabase.auth.onAuthStateChange((event,session)=>{if(event==="INITIAL_SESSION"&&!session&&!verified)return;if(event==="SIGNED_OUT"||event==="PASSWORD_RECOVERY"||session?.user.id!==uid){accountRef.current=null;tracker.setAccount(null);revoke();setRecord(null);}});
+    const refresh=(force=false,read=false)=>{if(live())void Promise.allSettled([...localWrites.current]).then(()=>instanceSync?.refresh(force,read));};
+    const visible=()=>{if(!document.hidden)refresh(false,true);else {tracker.pause();refresh(true,false);}};
+    const online=()=>refresh(true,true),hide=()=>{tracker.pause();refresh(true,false);};
+    document.addEventListener("visibilitychange",visible);window.addEventListener("online",online);window.addEventListener("pagehide",hide);
+    const interval=window.setInterval(()=>{if(!document.hidden)refresh(false,true);},60_000);
+    void(async()=>{
+      try{
+        // Open local data first; no network or cross-account session assumptions.
+        const days=await readRoutineDays(uid);if(abort.signal.aborted||accountRef.current!==uid)return;
+        for(const row of days)tracker.ingestCloud(uid,row.day,row.confirmed?.sessions??[],row.pending);
+        const settings=await mutateRoutineSettings(uid,r=>r);if(abort.signal.aborted||accountRef.current!==uid)return;setRecord(settings);
+        let legacy:RoutineMinutes|null=null;
+        try{
+          legacy=normalizeMinutes(JSON.parse(localStorage.getItem("flashkado-routine-settings-"+uid)??"null"));
+          const prefix="flashkado-routine-v2:"+encodeURIComponent(uid)+":";
+          const grouped=new Map<string,RoutineSession[]>();
+          for(let n=0;n<localStorage.length;n++){const key=localStorage.key(n);if(!key?.startsWith(prefix))continue;const day=key.slice(prefix.length,prefix.length+10);try{const row=JSON.parse(localStorage.getItem(key)??"null");if(validRoutineSession(row,day)&&key===routineJournalPrefix(uid,day)+row.id)grouped.set(day,[...(grouped.get(day)??[]),row]);}catch{}}
+          for(const [day,rows] of grouped){const result=await mutateRoutineDay(uid,day,old=>rows.reduce(queueRoutineDay,old));if(abort.signal.aborted||accountRef.current!==uid)return;tracker.ingestCloud(uid,day,result.confirmed?.sessions??[],result.pending);}
+        }catch{tracker.setCloudStatus(uid,"error");}
+        if(abort.signal.aborted||accountRef.current!==uid)return;verified=true;
+        const sync=createRoutineSyncCoordinator({account:uid,api:createRoutineSyncTransport(uid,()=>getReadAccessToken(uid),live,abort.signal),local:{day:(day,mutate)=>mutateRoutineDay(uid,day,mutate),days:()=>readRoutineDays(uid),settings:mutate=>mutateRoutineSettings(uid,mutate)},online:()=>navigator.onLine,isCurrent:live,now:()=>Date.now(),id:()=>crypto.randomUUID(),onDay:row=>tracker.ingestCloud(uid,row.day,row.confirmed?.sessions??[],row.pending),onSettings:setRecord,onStatus:status=>tracker.setCloudStatus(uid,status)});
+        coordinator.current=instanceSync=sync;
+        await sync.refresh(false,true,legacy);
+      }catch{if(!abort.signal.aborted)tracker.setCloudStatus(uid,"error");}
+    })();
+    return()=>{window.clearInterval(interval);document.removeEventListener("visibilitychange",visible);window.removeEventListener("online",online);window.removeEventListener("pagehide",hide);subscription.unsubscribe();revoke();};
+  },[user?.id,loading,getReadAccessToken,tracker]);
   useEffect(()=>{
     const timer=window.setInterval(()=>tracker.tick(),1000);
     const resume=()=>{tracker.refresh();if(!document.hidden&&document.hasFocus())tracker.resumePlayback();};
@@ -53,5 +101,7 @@ export function RoutineTimeProvider({children}:{children:ReactNode}){
     document.addEventListener("visibilitychange",visibility);window.addEventListener("pagehide",hide);window.addEventListener("blur",hide);window.addEventListener("focus",resume);window.addEventListener("storage",storage);
     return()=>{window.clearInterval(timer);document.removeEventListener("visibilitychange",visibility);window.removeEventListener("pagehide",hide);window.removeEventListener("blur",hide);window.removeEventListener("focus",resume);window.removeEventListener("storage",storage);tracker.pause();};
   },[tracker]);
-  return <RoutineContext.Provider value={tracker}>{children}</RoutineContext.Provider>;
+  const save=async(minutes:RoutineMinutes)=>{const uid=accountRef.current;if(!uid||uid!==user?.id)return;const next=await mutateRoutineSettings(uid,old=>queueRoutineSettings(old,minutes,crypto.randomUUID()));if(accountRef.current===uid)setRecord(next);};
+  const resolve=async(choice:"local"|"cloud")=>{const uid=accountRef.current;if(!uid||uid!==user?.id)return;const next=await mutateRoutineSettings(uid,old=>resolveRoutineSettings(old,choice,crypto.randomUUID()));if(accountRef.current===uid)setRecord(next);};
+  return <RoutineContext.Provider value={tracker}><PlanContext.Provider value={{record:record?.account===user?.id?record:null,save,resolve}}>{children}</PlanContext.Provider></RoutineContext.Provider>;
 }

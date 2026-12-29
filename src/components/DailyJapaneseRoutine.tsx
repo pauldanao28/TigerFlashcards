@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
-import { useRoutineSnapshot } from "@/context/RoutineTimeContext";
+import { useRoutinePlanSync, useRoutineSnapshot } from "@/context/RoutineTimeContext";
+import { normalizeMinutes } from "@/lib/routineSyncModel";
 import { ROUTINE_SKILLS, type RoutineSkill } from "@/lib/routineActiveTime";
 import Link from "next/link";
 import { ChevronRight, X, BookOpen, Pencil, BookText, Headphones, Mic } from "lucide-react";
@@ -23,6 +24,8 @@ export default function DailyJapaneseRoutine({ reviewsToday = 0, reviewGoal = 10
   const { user } = useAuth();
   const uid = user?.id;
   const timer = useRoutineSnapshot();
+  const plan=useRoutinePlanSync();
+  const accountPlan=plan?.record&&plan.record.account===uid?plan.record:null;
   const [minutes, setMinutes] = useState<Record<string, number>>(DEFAULT_MINUTES);
   const [manualDone, setManualDone] = useState<Partial<Record<RoutineSkill, boolean>>>({});
   const [editing, setEditing] = useState(false);
@@ -48,9 +51,13 @@ export default function DailyJapaneseRoutine({ reviewsToday = 0, reviewGoal = 10
     const onKey=(event:KeyboardEvent)=>{if(event.key==="Escape")setExpanded(false);};
     document.addEventListener("keydown",onKey);return()=>document.removeEventListener("keydown",onKey);
   },[expanded]);
+  useEffect(()=>{if(!ready||editing||!accountPlan)return;const synced=accountPlan.pending?.minutes??accountPlan.confirmed?.minutes;if(synced){setMinutes(synced);setSetup(false);}},[ready,editing,accountPlan]);
   const saveMinutes=(values:Record<string,number>)=>{
     if(!ready)return;
-    try{localStorage.setItem(settingsKey,JSON.stringify(values));setStorageWarning(false);}catch{setStorageWarning(true);}
+    const clean=normalizeMinutes(Object.fromEntries(ROUTINE_SKILLS.map(skill=>[skill,Math.round(values[skill]??0)])));if(!clean)return;
+    setMinutes(clean);
+    try{localStorage.setItem(settingsKey,JSON.stringify(clean));setStorageWarning(false);}catch{setStorageWarning(true);}
+    void plan?.save(clean).catch(()=>setStorageWarning(true));
   };
   const markManual=(skill:RoutineSkill,value:boolean)=>{
     if(!ready)return;
@@ -149,7 +156,9 @@ export default function DailyJapaneseRoutine({ reviewsToday = 0, reviewGoal = 10
           </div>;
         })}
       </div>
-      <p className="mt-3 text-xs text-slate-500">Active practice time is measured while the relevant screen is foregrounded. Manual Done and review goals are separate; earlier Home-only timer seconds are not counted as verified practice. This checkpoint stores progress on this device only.</p>
+      <p className="mt-3 text-xs text-slate-500">Active practice time is measured in the focused practice screen. Manual Done and review goals are separate; old Home-only seconds are not counted. Time and plan sync in the background, never per tap.</p>
+      <p className="mt-2 text-xs text-slate-500" role="status">{timer.cloudStatus==="synced"?"Account time synced":timer.cloudStatus==="syncing"?"Syncing account time…":timer.cloudStatus==="offline"?"Offline · local time retained":timer.cloudStatus==="error"?"Sync unavailable · local time retained":"Local time, pending sync"} · {Math.floor(Object.values(timer.confirmedTotals).reduce((n,v)=>n+v,0)/60000)} confirmed min</p>
+      {accountPlan?.conflict&&<div className="mt-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800"><p className="font-bold">Your local plan differs from the account plan.</p><p className="mt-1">Local {ROUTINE_SKILLS.map(skill=>skill+" "+(accountPlan.pending?.minutes[skill]??0)+"m").join(" · ")}</p><p className="mt-1">Account {ROUTINE_SKILLS.map(skill=>skill+" "+(accountPlan.confirmed?.minutes[skill]??0)+"m").join(" · ")}</p><div className="mt-2 flex gap-2"><button type="button" onClick={()=>void plan?.resolve("local").catch(()=>setStorageWarning(true))} className="rounded-lg bg-indigo-600 px-3 py-2 font-bold text-white">Keep local</button><button type="button" onClick={()=>void plan?.resolve("cloud").catch(()=>setStorageWarning(true))} className="rounded-lg border bg-white px-3 py-2 font-bold">Use account</button></div></div>}
       {(storageWarning||timer.storageError)&&<p role="status" className="mt-2 text-xs text-amber-700">Local storage unavailable. Recent changes may not survive closing the app.</p>}
       </div></div></div>}
     </section>
