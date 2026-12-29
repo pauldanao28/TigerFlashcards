@@ -53,6 +53,7 @@ function harness() {
   const rows = new Map();
   let calls = 0, usage = 0, generated = 0;
   let allow = true, block = null, malformed = false, mixedClue = false;
+  let rawOverride = null;
   let meterFailure = null, profile = {is_admin:false,is_premium:false};
   let user = {id:userId};
   const keyOf = key => [key.user_id,key.card_id,key.level].join(":");
@@ -81,13 +82,16 @@ function harness() {
     }
   }
   class FakeAI {
-    getGenerativeModel(){return {generateContent:async prompt=>{
+    getGenerativeModel(config){
+      assert.equal(config.generationConfig.responseSchema.type, "ARRAY");
+      assert.deepEqual(config.generationConfig.responseSchema.items.required, ["situation", "challenge", "hint", "answer", "meaning", "explanation"]);
+      return {generateContent:async prompt=>{
       calls++;
       if(block)await block;
       const count=Number(prompt.match(/exactly (\d+)/)[1]);
       const group=Array.from({length:count},()=>fixture(++generated));
       if(mixedClue)group[0].hint="Try using 品物 politely.";
-      return {response:{text:()=>JSON.stringify(malformed ? [fixture(1),fixture(1),fixture(1)] : group)}};
+      return {response:{text:()=>rawOverride ?? JSON.stringify(malformed ? [fixture(1),fixture(1),fixture(1)] : group)}};
     }};}
   }
   // Use the actual production rate limiter, mocking only the Supabase adapter.
@@ -118,7 +122,7 @@ function harness() {
     if(name==="node:crypto")return {randomUUID:()=>crypto.randomUUID()};
     if(name==="next/server")return {NextResponse:{json:(data,init)=>Response.json(data,init)}};
     if(name==="@supabase/supabase-js")return {createClient:()=>({from:table=>new Query(table)})};
-    if(name==="@google/generative-ai")return {GoogleGenerativeAI:FakeAI};
+    if(name==="@google/generative-ai")return {GoogleGenerativeAI:FakeAI,SchemaType:{ARRAY:"ARRAY",OBJECT:"OBJECT",STRING:"STRING"}};
     if(name==="@/lib/apiAuth")return {getAuthedUser:async()=>user};
     if(name==="@/lib/rateLimit")return rateLimit;
     if(name==="@/lib/realLifeContexts")return helpers;
@@ -133,7 +137,7 @@ function harness() {
     }),
   }));
   return {call, rows, get calls(){return calls}, get usage(){return usage}, setUser:v=>user=v, setAllowed:v=>allow=v,
-    hold:promise=>block=promise, malformed:v=>malformed=v, mixedClue:v=>mixedClue=v,
+    hold:promise=>block=promise, malformed:v=>malformed=v, mixedClue:v=>mixedClue=v, setRaw:v=>rawOverride=v,
     setMeterFailure:v=>meterFailure=v, setProfile:v=>profile=v, rateLimit,
     restore:()=>{if(original===undefined)delete process.env.GOOGLE_GEMINI_API_KEY;else process.env.GOOGLE_GEMINI_API_KEY=original;}};
 }
@@ -234,17 +238,26 @@ test("only strict usage callers fail closed; existing limits and admin exemption
   }finally{h.restore();}
 });
 
-test("mixed Japanese clue generation rejects the whole batch with no cache write", async()=>{
+test("mixed Japanese clue is never saved; independent valid entries survive without a second AI call", async()=>{
   const h=harness();
   try{
     assert.equal((await h.call("generate",0)).status,200);
     const saved=(await (await h.call("load")).json()).contexts;
     h.mixedClue(true);
-    assert.equal((await h.call("generate",3)).status,502);
-    assert.deepEqual((await (await h.call("load")).json()).contexts,saved);
+    const partial=await h.call("generate",3);
+    assert.equal(partial.status,200);
+    const data=await partial.json();
+    assert.match(data.notice,/Saved 2 of 3/);
+    assert.deepEqual(data.contexts.slice(0,3),saved);
+    assert.equal(data.contexts.length,5);
+    assert.equal(h.calls,2);
+    assert.equal(h.usage,2);
+    assert.equal(helpers.parseContexts(data.contexts).length,5);
+    assert.ok(data.contexts.every(c=>!c.hint.includes("品物")));
+    assert.deepEqual((await (await h.call("load")).json()).contexts,data.contexts);
     h.mixedClue(false);
-    assert.equal((await h.call("generate",3)).status,200);
-    assert.equal((await (await h.call("load")).json()).contexts.length,6);
+    assert.equal((await h.call("generate",5)).status,200);
+    assert.equal((await (await h.call("load")).json()).contexts.length,8);
   }finally{h.restore();}
 });
 
@@ -266,4 +279,65 @@ test("migration and UI contract: own-row RLS, server-only writes, explicit gener
   const detail=readFileSync(new URL("../src/components/CardDetailModal.tsx",import.meta.url),"utf8");
   assert.match(detail,/Example/);
   assert.match(detail,/Use in real life/);
+});
+
+test("realistic N3 mold output: wrapped JSON, quoted target in post-reveal explanation and unsafe pre-reveal fragment",()=>{
+  const mold = [
+    { situation:"You find black mold in the bathroom.",challenge:"Tell your landlord there is mold on the wall.",hint:"Use the pattern for something being present.",answer:"壁にカビが生えています。",meaning:"There is mold growing on the wall.",explanation:"「カビ」 is used for mold or mildew; the progressive describes its current state." },
+    { situation:"Someone offers you old bread.",challenge:"Explain why you cannot eat the bread.",hint:"Mention that it has mold on it.",answer:"パンにカビが生えているので、食べられません。",meaning:"I cannot eat it because the bread has mold.",explanation:"The causal clause explains your reason." },
+    { situation:"Your friend asks about cleaning.",challenge:"Ask them to remove the mold.",hint:"Say カビを取って.",answer:"カビを取ってくれませんか。",meaning:"Could you remove the mold?",explanation:"A polite request." }
+  ];
+  assert.equal(helpers.mergeGenerated([],mold),null); // reproduces previous all-or-nothing failure
+  const decoded=helpers.decodeGenerated(JSON.stringify({contexts:mold}));
+  assert.equal(decoded.length,3);
+  const result=helpers.collectGenerated([],decoded,"カビ");
+  assert.equal(result.added,2);
+  assert.equal(result.rejected,1);
+  assert.match(result.contexts[0].explanation,/the target word/);
+  assert.equal(result.contexts[0].answer,mold[0].answer);
+  assert.equal(helpers.parseContexts(result.contexts).length,2);
+  assert.equal(helpers.collectGenerated([], [{...mold[0],hint:"Try カビ."}],"カビ").added,0);
+  assert.equal(helpers.collectGenerated([], [{...mold[0],explanation:"カビ means 黒い菌."}],"カビ").added,0);
+  assert.equal(helpers.decodeGenerated("not JSON"),null);
+  const prior=Array.from({length:9},(_,i)=>fixture(i));
+  assert.equal(helpers.collectGenerated(prior,[fixture(9),fixture(10)],"品物").contexts.length,10);
+});
+
+test("invalid response format and no safe contexts are explicit failures; both retain cache and release lease", async()=>{
+  const h=harness();
+  try{
+    h.setRaw("unreadable model response");
+    const unreadable=await h.call("generate",0);
+    assert.equal(unreadable.status,502);
+    assert.match((await unreadable.json()).error,/unreadable format/);
+    h.setRaw(JSON.stringify([1,2,3]));
+    const invalid=await h.call("generate",0);
+    assert.equal(invalid.status,502);
+    assert.match((await invalid.json()).error,/no new safe, distinct contexts/);
+    assert.deepEqual((await (await h.call("load")).json()).contexts,[]);
+    for(const row of h.rows.values())assert.equal(row.lease_token,null);
+    assert.equal(h.calls,2);
+    h.setRaw(null);
+    assert.equal((await h.call("generate",0)).status,200);
+    assert.equal(h.calls,3);
+  }finally{h.restore();}
+});
+
+test("Study expanded back and Cards details share the exact component/key; switch views reuses saved cache",async()=>{
+  const flash=readFileSync(new URL("../src/components/Flashcard.tsx",import.meta.url),"utf8");
+  const detail=readFileSync(new URL("../src/components/CardDetailModal.tsx",import.meta.url),"utf8");
+  assert.match(flash,/showDetails && typeof document !== "undefined" && createPortal/);
+  assert.match(flash,/<RealLifeContexts key=\{`\$\{userId\}:\$\{card.id\}`\} userId=\{userId\} cardId=\{card.id\} defaultLevel=\{card.jlpt_level\}/);
+  assert.match(detail,/<RealLifeContexts key=\{`\$\{user.id\}:\$\{card.id\}`\} userId=\{user.id\} cardId=\{card.id\} defaultLevel=\{card.jlpt_level\}/);
+  assert.match(flash,/onClick=\{\(\) => setPracticeKey/);
+  const h=harness();
+  try{
+    // Cards opens and explicitly generates, Study opens with the same composite key.
+    const cardsResponse=await h.call("generate",0,{level:"N3"});
+    const cards=(await cardsResponse.json()).contexts;
+    const study=(await (await h.call("load",undefined,{level:"N3"})).json()).contexts;
+    assert.deepEqual(study,cards);
+    assert.equal(h.calls,1);
+    assert.equal(h.usage,1);
+  } finally {h.restore();}
 });
