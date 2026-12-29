@@ -38,3 +38,26 @@ export function createShadowSpeech(driver:SpeechDriver,onState:(state:"idle"|"pl
     }
   };
 }
+
+// Synchronous mode gate: stale React callbacks from a previous normal/shadow
+// render may still fire (e.g. a confirmation resolving), so the DOM alone is
+// not the authority for whether a repetition or destructive action is allowed.
+export function createShadowModeGate(){
+  let active:string|null=null,revision=0;
+  return {
+    version:()=>revision,
+    enter(identity:string){if(active!==null)return false;active=identity;revision++;return true;},
+    leave(identity:string){if(active!==identity)return false;active=null;revision++;return true;},
+    allowsNormal(version:number){return active===null&&version===revision;},
+    allowsShadow(identity:string,version:number){return active===identity&&version===revision;},
+  };
+}
+// Tab stays within the active modal lane. Null means normal in-lane browser
+// movement; boundary/outside gets an explicit wrap target.
+export function shadowFocusTarget(count:number,currentIndex:number,reverse:boolean):number|null{
+  if(count<1)return null;
+  if(currentIndex<0)return reverse?count-1:0;
+  if(reverse&&currentIndex===0)return count-1;
+  if(!reverse&&currentIndex===count-1)return 0;
+  return null;
+}

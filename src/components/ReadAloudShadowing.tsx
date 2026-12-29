@@ -8,7 +8,7 @@ import {useWordMining} from "@/hooks/useWordMining";
 import {useWordLookup} from "@/hooks/useWordLookup";
 import {queuePendingWords} from "@/lib/pendingWords";
 import {speakSentence,stopSentence} from "@/lib/tts";
-import {createShadowCursor,advanceShadowCursor,settleShadowPass,restartShadowPass,setShadowLookup,shadowingSentences,createShadowSpeech,type ShadowCursor} from "@/lib/shadowingSession";
+import {createShadowCursor,advanceShadowCursor,settleShadowPass,restartShadowPass,setShadowLookup,shadowingSentences,createShadowSpeech,shadowFocusTarget,type ShadowCursor} from "@/lib/shadowingSession";
 import type {ReadAloudSession} from "@/lib/readAloudSession";
 
 const primary="rounded-2xl bg-indigo-600 px-4 py-3 text-sm font-black text-white disabled:opacity-40";
@@ -23,6 +23,8 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
   const [message,setMessage]=useState("");
   const [queued,setQueued]=useState<Set<string>>(new Set());
   const [adding,setAdding]=useState(false);
+  const dialogRef=useRef<HTMLDivElement|null>(null),backRef=useRef<HTMLButtonElement|null>(null),replayRef=useRef<HTMLButtonElement|null>(null),lookupLayerRef=useRef<HTMLDivElement|null>(null);
+  const lookupWasOpen=useRef(false);
   const queuedRef=useRef(new Set<string>()),addingRef=useRef(false),alive=useRef(true),generation=useRef(0);
   const scopeRef=useRef(identity);scopeRef.current=identity;
   const currentRef=useRef(isCurrent);currentRef.current=isCurrent;
@@ -46,6 +48,40 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[identity,userId,session.passage.text]);
   useEffect(()=>{if(!enabled){speech.stop();closeLookup();commit(setShadowLookup(cursorRef.current,false));}},[enabled]);
+  const lookupOpen=!!lookup;
+  function focusables(scope:HTMLElement|null):HTMLElement[]{
+    if(!scope)return [];
+    return Array.from(scope.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], summary, [tabindex]:not([tabindex="-1"])'))
+      .filter(el=>el.tabIndex>=0&&el.getClientRects().length>0&&!el.closest('[inert], [aria-hidden="true"]'));
+  }
+  // Initial focus enters the exclusive Shadowing mode. Word lookup gets its
+  // own lane; closing it restores Replay on the same sentence without speech.
+  useEffect(()=>{
+    if(lookupOpen){
+      lookupWasOpen.current=true;
+      // Do not summon the mobile keyboard until the learner explicitly edits.
+      const controls=focusables(lookupLayerRef.current);
+      (controls.find(el=>el.tagName==="BUTTON")??controls[0])?.focus({preventScroll:true});
+    }else{
+      const replay=replayRef.current;
+      (lookupWasOpen.current&&replay&&!replay.disabled?replay:backRef.current)?.focus({preventScroll:true});
+      lookupWasOpen.current=false;
+    }
+  },[lookupOpen]);
+  useEffect(()=>{
+    const onKey=(event:KeyboardEvent)=>{
+      if(event.key!=="Tab"||event.defaultPrevented)return;
+      const root=dialogRef.current,active=document.activeElement;
+      // AppAlert portals (e.g. failed Add to List) keep their own focus.
+      if(!root||!active||!root.contains(active))return;
+      const scope=lookupOpen?lookupLayerRef.current:root;
+      const elements=focusables(scope),index=elements.indexOf(active as HTMLElement);
+      const target=shadowFocusTarget(elements.length,index,event.shiftKey);
+      if(target!==null){event.preventDefault();elements[target]?.focus();}
+    };
+    document.addEventListener("keydown",onKey);
+    return()=>document.removeEventListener("keydown",onKey);
+  },[lookupOpen,enabled,cursor.phase]);
   function replay(){
     const current=cursorRef.current;if(!live()||current.lookup||current.phase!=="ready"||!sentences[current.index])return;
     speech.replay(sentences[current.index],rate);
@@ -90,10 +126,10 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
   const finished=session.completed>=session.target;
   const disabled=!enabled||cursor.lookup||cursor.phase==="finishing"||adding;
   const active=sentences[cursor.index]??"";
-  return <div className="fixed inset-0 z-[260] flex flex-col bg-slate-50">
+  return <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Read Aloud Shadowing" className="fixed inset-0 z-[260] flex flex-col bg-slate-50">
     <header className="shrink-0 border-b bg-white px-5 pt-[max(1rem,env(safe-area-inset-top))] pb-3">
       <div className="mx-auto flex max-w-xl items-center justify-between gap-3">
-        <button type="button" onClick={()=>{if(cursorRef.current.phase==="finishing")return;speech.stop();onExit();}} disabled={cursor.phase==="finishing"} aria-label="Return to Read Aloud" className="rounded-xl border p-3 disabled:opacity-40"><ArrowLeft size={20}/></button>
+        <button ref={backRef} type="button" onClick={()=>{if(cursorRef.current.phase==="finishing"||cursorRef.current.lookup)return;speech.stop();onExit();}} disabled={cursor.phase==="finishing"||cursor.lookup} aria-label="Return to Read Aloud" className="rounded-xl border p-3 disabled:opacity-40"><ArrowLeft size={20}/></button>
         <div className="flex-1"><p className="text-xs font-black text-indigo-600">シャドーイング</p><h2 className="text-xl font-black text-slate-900">Shadowing</h2><p className="text-xs text-slate-500">{session.completed}/{session.target} full passage reads</p></div>
         <span className="rounded-xl bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-700">Sentence {sentences.length?cursor.index+1:0}/{sentences.length}</span>
       </div>
@@ -119,10 +155,10 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
           <div className="flex rounded-xl bg-slate-100 p-1">{([1,0.75] as const).map(value=><button type="button" key={value} aria-pressed={rate===value} disabled={disabled} onClick={()=>{speech.stop();setRate(value);}} className={"rounded-lg px-3 py-2 text-xs font-bold "+(rate===value?"bg-white text-indigo-700":"text-slate-500")}>{value===1?"Normal":"Slow"}</button>)}</div>
         </div>
         {cursor.phase==="complete"?<button type="button" className={primary+" w-full"} onClick={()=>finished?onExit():commit(restartShadowPass(cursorRef.current))} disabled={!enabled}>{finished?"Back to Read Aloud":"Start next pass"}</button>:
-        <div className="grid grid-cols-2 gap-3"><button type="button" disabled={disabled||!active||finished} onClick={replay} className="rounded-2xl border px-3 py-3 text-sm font-black text-indigo-700 disabled:opacity-40"><RotateCcw size={17} className="inline mr-1"/>Replay</button>
+        <div className="grid grid-cols-2 gap-3"><button ref={replayRef} type="button" disabled={disabled||!active||finished} onClick={replay} className="rounded-2xl border px-3 py-3 text-sm font-black text-indigo-700 disabled:opacity-40"><RotateCcw size={17} className="inline mr-1"/>Replay</button>
           <button type="button" disabled={disabled||!active||finished} onClick={()=>void next(cursor.index)} className={primary}><SkipForward size={17} className="inline mr-1"/>{cursor.phase==="finishing"?"Saving…":cursor.index===sentences.length-1?"Finish passage":"Next"}</button></div>}
       </div>
     </footer>
-    {lookup&&<WordLookupSheet lookup={lookup} onClose={dismissLookup} onEditWord={setEditWord} onAdd={addWord} isAdded={word=>queued.has(word)} adding={adding} addLabel="Add to List" addIcon={<Plus size={13}/>} layerClassName={{backdrop:"z-[310]",sheet:"z-[320] bottom-0 left-0 right-0 max-h-[85dvh] overflow-y-auto"}}/>}
+    {lookup&&<div ref={lookupLayerRef}><WordLookupSheet lookup={lookup} onClose={dismissLookup} onEditWord={setEditWord} onAdd={addWord} isAdded={word=>queued.has(word)} adding={adding} addLabel="Add to List" addIcon={<Plus size={13}/>} layerClassName={{backdrop:"z-[310]",sheet:"z-[320] bottom-0 left-0 right-0 max-h-[85dvh] overflow-y-auto"}}/></div>}
   </div>;
 }

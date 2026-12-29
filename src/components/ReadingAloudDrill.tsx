@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { BookOpen, Check, RotateCcw, X } from "lucide-react";
 import CustomSelect from "@/components/CustomSelect";
 import ReadAloudShadowing from "@/components/ReadAloudShadowing";
+import {createShadowModeGate} from "@/lib/shadowingSession";
 import { authedFetch } from "@/lib/authedFetch";
 import { useAppAlert } from "@/context/AlertContext";
 import { READ_LEVELS, parseReadAloudPassage, READ_ALOUD_SHELF_CAP, readAloudPassageKey, type SavedReadAloud } from "@/lib/readAloudSession";
@@ -21,6 +22,11 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const snapshot=syncSnapshot(view.state),session=snapshot.active,shelf=snapshot.shelf;
   const [showShelf,setShowShelf]=useState(false);
   const [shadowIdentity,setShadowIdentity]=useState<string|null>(null);
+  const shadowGate=useRef(createShadowModeGate()).current;
+  const modeVersion=shadowGate.version();
+  const launcherRef=useRef<HTMLButtonElement|null>(null),closeRef=useRef<HTMLButtonElement|null>(null);
+  const normalScrollRef=useRef<HTMLDivElement|null>(null),normalScrollTop=useRef(0),restoreLauncher=useRef(false);
+  const normalCurrent=()=>shadowGate.allowsNormal(modeVersion);
   const [shelfMessage,setShelfMessage]=useState("");
   const pending=useRef<AbortController|null>(null);
   const alive=useRef(true),closing=useRef(false),localOps=useRef(new Set<Promise<boolean>>());
@@ -44,14 +50,24 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const activeId=view.state.active;
   const activeEpoch=activeId?view.state.passages[activeId]?.epoch:null;
   const identity=activeId&&activeEpoch?JSON.stringify([userId,activeId,activeEpoch]):null;
-  useEffect(()=>{if(shadowIdentity&&(!ready||shadowIdentity!==identity))setShadowIdentity(null);},[shadowIdentity,identity,ready]);
+  const shadowActive=!!(ready&&session?.understood&&identity&&shadowIdentity===identity);
+  useEffect(()=>{
+    if(shadowIdentity&&!shadowActive&&shadowGate.leave(shadowIdentity)){restoreLauncher.current=true;setShadowIdentity(null);}
+  },[shadowIdentity,shadowActive,shadowGate]);
+  useEffect(()=>{
+    if(!shadowActive&&restoreLauncher.current){
+      restoreLauncher.current=false;
+      if(normalScrollRef.current)normalScrollRef.current.scrollTop=normalScrollTop.current;
+      if(launcherRef.current)launcherRef.current.focus({preventScroll:true});else closeRef.current?.focus();
+    }
+  },[shadowActive]);
   useEffect(()=>{setShowMeaning(false);setTopic("");if(session){setLevel(session.level);setMinutes(session.minutes);setTarget(session.target);}},[activeId]);
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;pending.current?.abort();pending.current=null;}},[]);
   useEffect(()=>{if(!view.ready&&pending.current){pending.current.abort();pending.current=null;setGenerating(false);}},[view.ready]);
   const current=()=>sync.latest.current.state;
 
-  async function mutate(action:SyncIntent,retainConflict=false,flush=false){
-    if(!alive.current||!sync.latest.current.ready||closing.current)return false;
+  async function mutate(action:SyncIntent,retainConflict=false,flush=false,shadowExpected?:string){
+    if(!alive.current||!sync.latest.current.ready||closing.current||!(shadowExpected?shadowCurrent(shadowExpected):normalCurrent()))return false;
     try{
       const task=sync.mutate(action,retainConflict);localOps.current.add(task);
       let accepted:boolean;try{accepted=await task;}finally{localOps.current.delete(task);}
@@ -63,7 +79,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   }
   async function saveToShelf(){
     const state=current(),id=state.active,p=id?state.passages[id]:null;
-    if(!id||!p||!ready)return;
+    if(!id||!p||!ready||!normalCurrent())return;
     const tombstone=state.tombstones[id]??null;
     if(tombstone&&!await showConfirm("This passage was previously removed. Save it to your shelf again?",{confirmLabel:"Save again"}))return;
     if(await mutate({kind:"save",id,epoch:p.epoch,label:topic||p.label,observedTombstone:tombstone,practice:p})){
@@ -71,21 +87,23 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     }
   }
   async function resumeSaved(entry:SavedReadAloud){
-    if(!ready||pending.current)return;
+    if(!ready||pending.current||!normalCurrent())return;
     const state=current(),id=await passageId(entry.session.passage),p=state.passages[id],expected=observe(state);
+    if(!normalCurrent())return;
     if(!p||!state.shelf.includes(id))return;
     if(expected&&expected.id!==id&&!await showConfirm(expected.saved?"Switch to this saved passage? Your current passage stays on the shelf.":"Switch to this saved passage? Your current unsaved passage will be replaced. Save it first to keep it.",{confirmLabel:"Switch passage"}))return;
     if(await mutate({kind:"switch",expected,id,epoch:p.epoch},false,true)){setShowMeaning(false);setShowShelf(false);setError("");}
   }
   async function deleteSaved(entry:SavedReadAloud){
-    if(!ready)return;
+    if(!ready||!normalCurrent())return;
     const state=current(),id=await passageId(entry.session.passage),observed=observe(state,id);
+    if(!normalCurrent())return;
     if(!observed?.saved)return;
     if(!await showConfirm("Remove this saved passage from the shelf? Active practice, if any, stays unchanged.",{confirmLabel:"Remove",danger:true}))return;
     await mutate({kind:"remove",observed,tombstone:crypto.randomUUID(),nextEpoch:crypto.randomUUID()},false,true);
   }
   async function generate(){
-    if(!ready||current().active||pending.current||closing.current||generatedRecovery)return;
+    if(!ready||current().active||pending.current||closing.current||generatedRecovery||!normalCurrent())return;
     const controller=new AbortController();pending.current=controller;setGenerating(true);setError("");
     try{
       const response=await authedFetch("/api/reader/generate",{method:"POST",body:JSON.stringify({mode:"read-aloud",level,minutes,topic,expectedUserId:userId}),signal:controller.signal});
@@ -101,41 +119,42 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     finally{if(pending.current===controller){pending.current=null;setGenerating(false);}}
   }
   async function newPassage(){
-    if(!ready||pending.current)return;
+    if(!ready||pending.current||!normalCurrent())return;
     const expected=observe(current());if(!expected)return;
     if(!await showConfirm(expected.saved?"Start a new passage? The current passage stays on your shelf.":"Start a new passage? This replaces your unsaved current passage and progress. Save it first to keep it.",{confirmLabel:"New passage",danger:true}))return;
     if(await mutate({kind:"stop",expected},false,true)){setShowMeaning(false);setError("");}
   }
   async function restart(){
-    const observed=observe(current());if(!ready||!observed)return;
+    const observed=observe(current());if(!ready||!observed||!normalCurrent())return;
     if(!await showConfirm("Restart the repeat counter for this passage? The text, notes and target stay the same.",{confirmLabel:"Restart counter"}))return;
     await mutate({kind:"restart",observed,nextEpoch:crypto.randomUUID()},false,true);
   }
   async function understood(){
-    const p=observe(current());if(p&&ready&&await mutate({kind:"understood",id:p.id,epoch:p.epoch}))setShowMeaning(false);
+    const p=observe(current());if(p&&ready&&normalCurrent()&&await mutate({kind:"understood",id:p.id,epoch:p.epoch}))setShowMeaning(false);
   }
-  function repeat(){const p=observe(current());if(p&&ready&&p.understood&&p.completed<p.target)void mutate({kind:"repeat",id:p.id,epoch:p.epoch});}
+  function repeat(){if(!normalCurrent())return;const p=observe(current());if(p&&ready&&p.understood&&p.completed<p.target)void mutate({kind:"repeat",id:p.id,epoch:p.epoch});}
   function shadowCurrent(expected:string){
     const latest=sync.latest.current,p=observe(latest.state);
-    return alive.current&&!closing.current&&latest.ready&&!latest.blocked&&latest.status!=="review"&&!!p&&p.understood&&JSON.stringify([userId,p.id,p.epoch])===expected;
+    return shadowGate.allowsShadow(expected,modeVersion)&&alive.current&&!closing.current&&latest.ready&&!latest.blocked&&latest.status!=="review"&&!!p&&p.understood&&JSON.stringify([userId,p.id,p.epoch])===expected;
   }
   async function completeShadowPass(expected:string){
     if(!shadowCurrent(expected))return false;
     const p=observe(current());if(!p||p.completed>=p.target)return false;
     // The one existing synced repetition intent, only after every sentence.
-    return mutate({kind:"repeat",id:p.id,epoch:p.epoch});
+    return mutate({kind:"repeat",id:p.id,epoch:p.epoch},false,false,expected);
   }
-  function changeTarget(value:string){const p=observe(current()),amount=Number(value);if(p&&ready)void mutate({kind:"target",id:p.id,epoch:p.epoch,target:amount});else setTarget(amount);}
+  function changeTarget(value:string){if(!normalCurrent())return;const p=observe(current()),amount=Number(value);if(p&&ready)void mutate({kind:"target",id:p.id,epoch:p.epoch,target:amount});else setTarget(amount);}
   async function close(){
-    if(closing.current||generating)return;
+    if(closing.current||generating||!normalCurrent())return;
     if(generatedRecovery&&!await showConfirm("This new passage could not be saved locally. Close and discard the unsaved draft?",{confirmLabel:"Discard unsaved draft",danger:true}))return;
+    if(!normalCurrent())return;
     closing.current=true;
     await Promise.allSettled([...localOps.current]);
     if(sync.latest.current.pending.length)await Promise.race([sync.flush(),new Promise(resolve=>setTimeout(resolve,500))]).catch(()=>{});
     if(alive.current)onClose();
   }
   async function resolveConflict(discard:boolean){
-    const reviewed=view,op=reviewed.blocked;if(!op||resolving)return;
+    const reviewed=view,op=reviewed.blocked;if(!op||resolving||!normalCurrent())return;
     const latest=sync.latest.current;
     if(latest.revision!==reviewed.revision||JSON.stringify(latest.blocked)!==JSON.stringify(op)){setShelfMessage("Account practice changed. Review the latest version first.");return;}
     const replacement=discard?{kind:"discard" as const}:reviewAction(reviewed.state,op,reviewRemovals,reviewPreference,overlapChoices,reviewed.revision);
@@ -146,10 +165,23 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     const tombstone=reviewedIntent.kind==="save"&&!!reviewed.state.tombstones[reviewedIntent.id];
     const prompt=discard?"Discard this pending change from account sync? A recovery copy remains on this device.":`Apply this reviewed change to the account?${replacing&&active&&!active.saved?" Your current unsaved passage will be replaced.":""}${tombstone?" This passage was previously removed; you are explicitly saving it again.":""}${reviewRemovals.length?" The selected saved passages will be removed.":""} The change applies only if your practice still matches the reviewed state.`;
     if(!await showConfirm(prompt,{confirmLabel:discard?"Discard pending change":"Apply reviewed change",danger:true}))return;
+    if(!normalCurrent())return;
     setResolving(true);
     try{await sync.resolve(op,replacement);if(alive.current)setShelfMessage("");}
     catch{if(alive.current)setShelfMessage("Sync changed while reviewing. Please retry and review the updated state.");}
     finally{if(alive.current)setResolving(false);}
+  }
+  function enterShadowing(){
+    if(!identity||!normalCurrent()||!ready||!session?.understood||session.completed>=session.target||pending.current||generating||closing.current||localOps.current.size||resolving||generatedRecovery)return;
+    const latest=sync.latest.current,p=observe(latest.state);
+    if(!latest.ready||latest.blocked||latest.status==="review"||!p||!p.understood||p.completed>=p.target||JSON.stringify([userId,p.id,p.epoch])!==identity)return;
+    if(!shadowGate.enter(identity))return;
+    normalScrollTop.current=normalScrollRef.current?.scrollTop??0;
+    setShadowIdentity(identity);
+  }
+  function exitShadowing(expected:string){
+    if(!shadowGate.allowsShadow(expected,modeVersion)||!shadowGate.leave(expected))return;
+    restoreLauncher.current=true;setShadowIdentity(null);
   }
   const finished=!!session&&session.completed>=session.target;
   const learning=!!session&&(!session.understood||showMeaning);
@@ -158,11 +190,14 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const conflictIntent=view.blocked?.intent.kind==="review"?view.blocked.intent.action:view.blocked?.intent;
   const conflictKind=conflictIntent?.kind;
   const overlapIds=conflictIntent?.kind==="import"?legacyOverlapIds(view.state,conflictIntent.state):[];
-  return <div className="fixed inset-0 z-[250] overflow-y-auto bg-slate-50">
+  // Exclusive mode: underlying normal controls are not present in the DOM,
+  // so keyboard or pointer input cannot reach them during a shadowing pass.
+  if(shadowActive&&session&&identity)return <ReadAloudShadowing key={identity} userId={userId} identity={identity} session={session} enabled={ready} isCurrent={()=>shadowCurrent(identity)} onComplete={()=>completeShadowPass(identity)} onExit={()=>exitShadowing(identity)}/>;
+  return <div ref={normalScrollRef} className="fixed inset-0 z-[250] overflow-y-auto bg-slate-50">
     <div className="mx-auto max-w-xl px-5 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(4rem,env(safe-area-inset-bottom))]">
       <header className="flex items-center justify-between">
         <div><p className="text-xs font-black text-indigo-600">音読練習</p><h2 className="text-2xl font-black text-slate-900">Read Aloud</h2></div>
-        <button type="button" onClick={()=>void close()} disabled={generating} aria-label="Close reading drill" className="rounded-xl border bg-white p-3 disabled:opacity-50"><X size={20}/></button>
+        <button ref={closeRef} type="button" onClick={()=>void close()} disabled={generating} aria-label="Close reading drill" className="rounded-xl border bg-white p-3 disabled:opacity-50"><X size={20}/></button>
       </header>
       <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border bg-white px-3 py-2 text-xs">
         <span role="status" className={view.status==="error"||view.status==="review"?"text-amber-700":"text-slate-600"}>{!view.ready&&view.status!=="error"?"Opening saved practice…":labels[view.status]}</span>
@@ -247,7 +282,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
           {finished ? <div role="status" className="text-center"><Check className="mx-auto text-emerald-600"/><h3 className="font-black text-slate-900">Repeat goal complete!</h3><p className="text-sm text-slate-600">Great work. You can increase your goal or restart the same passage.</p><button type="button" onClick={restart} disabled={!ready} className="mt-3 rounded-xl border px-3 py-2 text-sm font-bold text-indigo-700">Restart counter</button></div> : <>
             <p className="text-sm text-slate-600">Read the entire passage aloud, then tap once when finished. Repeat the same passage.</p>
             <button type="button" onClick={repeat} className={primary} disabled={!ready}>Finished reading once</button>
-            <button type="button" onClick={()=>{if(identity&&shadowCurrent(identity))setShadowIdentity(identity);}} disabled={!ready||!identity} className="w-full rounded-xl border border-indigo-200 bg-indigo-50 p-3 text-sm font-bold text-indigo-700 disabled:opacity-40">Shadowing · sentence by sentence</button>
+            <button ref={launcherRef} type="button" onClick={enterShadowing} disabled={!ready||!identity||generating||resolving} className="w-full rounded-xl border border-indigo-200 bg-indigo-50 p-3 text-sm font-bold text-indigo-700 disabled:opacity-40">Shadowing · sentence by sentence</button>
           </>}
           <button type="button" onClick={() => setShowMeaning(v => !v)} className="w-full rounded-xl border p-3 text-sm font-bold text-indigo-700"><BookOpen size={16} className="inline mr-2"/>{showMeaning ? "Hide study notes" : "Review meaning and vocabulary"}</button>
         </section>}
@@ -256,7 +291,6 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
       </div>}
 
       {error && <p role="alert" className="mt-4 text-sm text-rose-700">{error}</p>}
-      {ready&&session?.understood&&identity&&shadowIdentity===identity&&<ReadAloudShadowing key={identity} userId={userId} identity={identity} session={session} enabled={ready} isCurrent={()=>shadowCurrent(identity)} onComplete={()=>completeShadowPass(identity)} onExit={()=>setShadowIdentity(null)}/>}
     </div>
   </div>;
 }
