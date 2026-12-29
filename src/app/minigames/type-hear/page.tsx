@@ -1,4 +1,5 @@
 "use client";
+import {startRoutineRound,completeRoutineRound,type RoutineRound} from "@/lib/routineCountRound";
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -53,6 +54,8 @@ export default function TypeHearGame() {
   const [isNewBest, setIsNewBest] = useState(false);
   const queueRef = useRef<Card[]>([]);
   const cardsRef = useRef<Card[]>([]);
+  const round=useRef<RoutineRound|null>(null),unitIndex=useRef(-1);
+  const answerGuard=useRef(false);
 
   useEffect(() => {
     supabase.auth.getSession().then(async ({ data: { session } }) => {
@@ -74,6 +77,7 @@ export default function TypeHearGame() {
     if (q.length === 0) q = shuffle(cardsRef.current);
     const [next, ...rest] = q;
     queueRef.current = rest;
+    unitIndex.current++;answerGuard.current=false;
     setCurrent(next);
     setChoices(buildChoices(next, cardsRef.current));
     setSelected(null);
@@ -81,6 +85,7 @@ export default function TypeHearGame() {
   }, []);
 
   const startGame = useCallback(() => {
+    round.current=startRoutineRound(userId??"");unitIndex.current=-1;answerGuard.current=false;
     queueRef.current = shuffle(cardsRef.current);
     setScore(0);
     setCombo(0);
@@ -89,7 +94,7 @@ export default function TypeHearGame() {
     setIsNewBest(false);
     setGameState("playing");
     spawnCard();
-  }, [spawnCard]);
+  }, [spawnCard,userId]);
 
   useEffect(() => {
     if (gameState !== "playing") return;
@@ -107,8 +112,11 @@ export default function TypeHearGame() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameState]);
 
+  const displayedUnit=unitIndex.current;
   const handleChoice = (choice: string) => {
-    if (selected || !current || gameState !== "playing") return;
+    if (selected || !current || gameState !== "playing"||answerGuard.current) return;
+    answerGuard.current=true;
+    if(userId)completeRoutineRound(round.current,userId,displayedUnit,"listen_pick");
     setSelected(choice);
     if (choice === current.english) {
       setCombo((c) => {
@@ -119,7 +127,7 @@ export default function TypeHearGame() {
     } else {
       setCombo(0);
     }
-    setTimeout(spawnCard, 650);
+    const expected=round.current;setTimeout(()=>{if(round.current===expected)spawnCard();}, 650);
   };
 
   const timerPct = (timeLeft / DURATION) * 100;

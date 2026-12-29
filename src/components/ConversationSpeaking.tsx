@@ -1,6 +1,6 @@
 "use client";
-import { useAuth } from "@/context/AuthContext";
-import { useRoutinePractice } from "@/context/RoutineTimeContext";
+import {useAuth} from "@/context/AuthContext";
+import {startRoutineRound,completeRoutineRound,type RoutineRound} from "@/lib/routineCountRound";
 import { useEffect, useRef, useState } from "react";
 import { X, Mic, Square, Loader2, RotateCcw } from "lucide-react";
 import { authedFetch } from "@/lib/authedFetch";
@@ -20,6 +20,8 @@ const scenarios = [
 ];
 
 export default function ConversationSpeaking({ onClose }: { onClose: () => void }) {
+  const {user}=useAuth(),account=user?.id??"";
+  const routineRound=useRef<RoutineRound|null>(null);
   const [scenario, setScenario] = useState("restaurant");
   const [customTopic, setCustomTopic] = useState("");
   const [recentTopics, setRecentTopics] = useState<string[]>([]);
@@ -41,10 +43,8 @@ export default function ConversationSpeaking({ onClose }: { onClose: () => void 
   const [attempts, setAttempts] = useState(0);
   const [correct, setCorrect] = useState(0);
   const [done, setDone] = useState(false);
-  const {user}=useAuth();
-  const {control:routineControl}=useRoutinePractice(user?.id,direction==="en-ja"?"speaking":"reading",turns.length>0&&!done&&!loading&&!checking&&!error,"long",direction);
   const recognizer = useRef<Recognizer | null>(null);
-  useEffect(() => () => { recognizer.current?.stop(); }, []);
+  useEffect(() => () => { recognizer.current?.stop(); routineRound.current=null; }, []);
 
   const start = async () => {
     setLoading(true); setError("");
@@ -58,6 +58,7 @@ export default function ConversationSpeaking({ onClose }: { onClose: () => void 
         setRecentTopics(next);
         try { localStorage.setItem("flashkado-speaking-topics", JSON.stringify(next)); } catch { /* ignore */ }
       }
+      routineRound.current=startRoutineRound(account);
       setTurns(body.turns); setIndex(0); setAnswer(""); setFeedback(null); setRevealed(false); setCorrect(0); setAttempts(0); setDone(false);
     } catch (e) { setError(e instanceof Error ? e.message : "Could not start"); }
     finally { setLoading(false); }
@@ -82,6 +83,7 @@ export default function ConversationSpeaking({ onClose }: { onClose: () => void 
   const check = async () => {
     const turn = turns[index];
     if (!turn || !answer.trim() || checking) return;
+    const round=routineRound.current,turnIndex=index,source=direction==="ja-en"?"conversation_jp_en":"conversation_en_jp";
     setChecking(true); setError("");
     try {
       const response = await authedFetch("/api/quiz/sentence-feedback", {
@@ -90,6 +92,7 @@ export default function ConversationSpeaking({ onClose }: { onClose: () => void 
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || "Feedback unavailable");
+      if(round && routineRound.current===round)completeRoutineRound(round,account,turnIndex,source);
       setFeedback(body); setRevealed(true);
     } catch (e) { setError(e instanceof Error ? e.message : "Could not check answer"); }
     finally { setChecking(false); }
@@ -110,7 +113,6 @@ export default function ConversationSpeaking({ onClose }: { onClose: () => void 
           <div><p className="text-[10px] font-black uppercase tracking-widest text-indigo-600">Japanese speaking</p><h2 className="text-2xl font-black">Conversation Speaking</h2></div>
           <button type="button" onClick={onClose} aria-label="Close conversation speaking" className="p-3 rounded-full bg-white border border-slate-200"><X size={20}/></button>
         </div>
-        {routineControl}
         {!turns.length ? (
           <div className="space-y-5">
             <p className="text-sm text-slate-600">Practise a connected conversation, one spoken Japanese response at a time. Your settings start with Restaurant · N4 · Mixed.</p>

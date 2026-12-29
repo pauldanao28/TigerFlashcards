@@ -1,5 +1,5 @@
 "use client";
-import { useRoutinePractice } from "@/context/RoutineTimeContext";
+import {countDay} from "@/lib/routineCountModel";
 
 import { useEffect, useRef, useState } from "react";
 import { BookOpen, Check, RotateCcw, X } from "lucide-react";
@@ -52,7 +52,6 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const activeEpoch=activeId?view.state.passages[activeId]?.epoch:null;
   const identity=activeId&&activeEpoch?JSON.stringify([userId,activeId,activeEpoch]):null;
   const shadowActive=!!(ready&&session?.understood&&identity&&shadowIdentity===identity);
-  const {control:routineControl}=useRoutinePractice(userId,session?.understood?"speaking":"reading",!!(ready&&session&&!shadowActive&&!showShelf&&!generating&&!resolving&&!error&&!generatedRecovery),"long",identity??"");
   useEffect(()=>{
     if(shadowIdentity&&!shadowActive&&shadowGate.leave(shadowIdentity)){restoreLauncher.current=true;setShadowIdentity(null);}
   },[shadowIdentity,shadowActive,shadowGate]);
@@ -68,10 +67,10 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   useEffect(()=>{if(!view.ready&&pending.current){pending.current.abort();pending.current=null;setGenerating(false);}},[view.ready]);
   const current=()=>sync.latest.current.state;
 
-  async function mutate(action:SyncIntent,retainConflict=false,flush=false,shadowExpected?:string){
+  async function mutate(action:SyncIntent,retainConflict=false,flush=false,shadowExpected?:string,routineDay?:string){
     if(!alive.current||!sync.latest.current.ready||closing.current||!(shadowExpected?shadowCurrent(shadowExpected):normalCurrent()))return false;
     try{
-      const task=sync.mutate(action,retainConflict);localOps.current.add(task);
+      const task=sync.mutate(action,retainConflict,routineDay);localOps.current.add(task);
       let accepted:boolean;try{accepted=await task;}finally{localOps.current.delete(task);}
       if(!alive.current)return false;
       setShelfMessage(accepted?"": "Practice changed or shelf is full. Review the latest progress before continuing.");
@@ -131,19 +130,30 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     if(!await showConfirm("Restart the repeat counter for this passage? The text, notes and target stay the same.",{confirmLabel:"Restart counter"}))return;
     await mutate({kind:"restart",observed,nextEpoch:crypto.randomUUID()},false,true);
   }
+  const completionBusy=useRef(false);
   async function understood(){
-    const p=observe(current());if(p&&ready&&normalCurrent()&&await mutate({kind:"understood",id:p.id,epoch:p.epoch}))setShowMeaning(false);
+    const p=observe(current());if(!p||p.understood||!ready||!normalCurrent()||completionBusy.current)return;
+    completionBusy.current=true;const day=countDay();
+    try{if(await mutate({kind:"understood",id:p.id,epoch:p.epoch},false,false,undefined,day))setShowMeaning(false);}
+    finally{completionBusy.current=false;}
   }
-  function repeat(){if(!normalCurrent())return;const p=observe(current());if(p&&ready&&p.understood&&p.completed<p.target)void mutate({kind:"repeat",id:p.id,epoch:p.epoch});}
+  async function completeRepeat(shadowExpected?:string){
+    const p=observe(current());
+    if(completionBusy.current||!p||!ready||!p.understood||p.completed>=p.target||!(shadowExpected?shadowCurrent(shadowExpected):normalCurrent()))return false;
+    completionBusy.current=true;
+    const day=countDay();
+    try{
+      return await mutate({kind:"repeat",id:p.id,epoch:p.epoch,ordinal:p.completed+1},false,false,shadowExpected,day);
+    }finally{completionBusy.current=false;}
+  }
+  function repeat(){void completeRepeat();}
   function shadowCurrent(expected:string){
     const latest=sync.latest.current,p=observe(latest.state);
     return shadowGate.allowsShadow(expected,modeVersion)&&alive.current&&!closing.current&&latest.ready&&!latest.blocked&&latest.status!=="review"&&!!p&&p.understood&&JSON.stringify([userId,p.id,p.epoch])===expected;
   }
   async function completeShadowPass(expected:string){
-    if(!shadowCurrent(expected))return false;
-    const p=observe(current());if(!p||p.completed>=p.target)return false;
-    // The one existing synced repetition intent, only after every sentence.
-    return mutate({kind:"repeat",id:p.id,epoch:p.epoch},false,false,expected);
+    // Both normal and Shadowing full-pass completion use this same identity.
+    return completeRepeat(expected);
   }
   function changeTarget(value:string){if(!normalCurrent())return;const p=observe(current()),amount=Number(value);if(p&&ready)void mutate({kind:"target",id:p.id,epoch:p.epoch,target:amount});else setTarget(amount);}
   async function close(){
@@ -201,7 +211,6 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
         <div><p className="text-xs font-black text-indigo-600">音読練習</p><h2 className="text-2xl font-black text-slate-900">Read Aloud</h2></div>
         <button ref={closeRef} type="button" onClick={()=>void close()} disabled={generating} aria-label="Close reading drill" className="rounded-xl border bg-white p-3 disabled:opacity-50"><X size={20}/></button>
       </header>
-      {routineControl}
       <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border bg-white px-3 py-2 text-xs">
         <span role="status" className={view.status==="error"||view.status==="review"?"text-amber-700":"text-slate-600"}>{!view.ready&&view.status!=="error"?"Opening saved practice…":labels[view.status]}</span>
         {(view.status==="error"||view.status==="offline"||view.pending.length>0)&&<button type="button" onClick={sync.retry} className="font-bold text-indigo-700">Retry sync</button>}

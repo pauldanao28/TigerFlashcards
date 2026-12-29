@@ -7,7 +7,7 @@ const url=code=>"data:text/javascript;base64,"+Buffer.from(code).toString("base6
 const daily=url(stripTypeScriptTypes(source("dailyStudyGoal"))),critical=url(stripTypeScriptTypes(source("cardsCriticalRead")));
 let current="A",tokenSerial=1,gate=null,preflight=null,sent=[],server=new Set(),fail=false,readHook=null;
 const subscriptions=new Set(),storage=new Map();
-globalThis.window={};
+globalThis.window=new EventTarget();
 Object.defineProperty(globalThis,"navigator",{value:{onLine:true},configurable:true});
 globalThis.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)};
 const session=()=>current?{user:{id:current},access_token:current+"-"+tokenSerial,expires_at:Math.floor(Date.now()/1000)+3600}:null;
@@ -30,7 +30,8 @@ globalThis.scopedQueueMock=accessToken=>({
  }}}
 });
 const backend=url("export const supabase=globalThis.queueMock;export const createScopedReadClient=globalThis.scopedQueueMock;");
-const code=stripTypeScriptTypes(source("offlineReviewQueue")).replace('"@/lib/supabase"',JSON.stringify(backend)).replace('"@/lib/cardsCriticalRead"',JSON.stringify(critical)).replace('"@/lib/dailyStudyGoal"',JSON.stringify(daily));
+const notifications=url("export function countSourceChanged(account){globalThis.window.dispatchEvent(new CustomEvent(\"flashkado:count-source-updated\", {detail:{account}}))}");
+const code=stripTypeScriptTypes(source("offlineReviewQueue")).replace('"@/lib/supabase"',JSON.stringify(backend)).replace('"@/lib/cardsCriticalRead"',JSON.stringify(critical)).replace('"@/lib/dailyStudyGoal"',JSON.stringify(daily)).replace('"@/lib/routineCountClient"',JSON.stringify(notifications));
 const q=await import(url(code)),goals=await import(daily);
 const next=()=>new Promise(resolve=>setImmediate(resolve));
 const reset=()=>{storage.clear();sent=[];server.clear();current="A";tokenSerial=1;gate=null;preflight=null;fail=false;readHook=null;assert.equal(subscriptions.size,0)};

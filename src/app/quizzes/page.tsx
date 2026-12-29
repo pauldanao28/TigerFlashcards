@@ -251,22 +251,22 @@ function QuizzesInner() {
       </div>
 
       {/* Overlays */}
-      {active && userId && showConversation && <ConversationSpeaking onClose={() => setShowConversation(false)} />}
+      {active && userId && showConversation && <ConversationSpeaking key={userId} onClose={() => setShowConversation(false)} />}
       {active && userId && showReadingAloud && <ReadingAloudDrill key={userId} userId={userId} onClose={() => setShowReadingAloud(false)} />}
       {active && userId && showSentence && (
-        <SentenceQuiz userId={userId} isAdmin={isAdmin} onClose={() => setShowSentence(false)} />
+        <SentenceQuiz key={userId} userId={userId} isAdmin={isAdmin} onClose={() => setShowSentence(false)} />
       )}
       {active && userId && showListening && (
-        <ListeningQuiz userId={userId} isAdmin={isAdmin} onClose={() => setShowListening(false)} />
+        <ListeningQuiz key={userId} userId={userId} isAdmin={isAdmin} onClose={() => setShowListening(false)} />
       )}
       {active && userId && showGrammar && (
-        <GrammarQuiz userId={userId} onClose={() => setShowGrammar(false)} />
+        <GrammarQuiz key={userId} userId={userId} onClose={() => setShowGrammar(false)} />
       )}
       {active && userId && showReader && (
-        <ReaderView userId={userId} onClose={() => setShowReader(false)} />
+        <ReaderView key={userId} userId={userId} onClose={() => setShowReader(false)} />
       )}
       {active && userId && showWatch && (
-        <WatchView userId={userId} onClose={() => setShowWatch(false)} />
+        <WatchView key={userId} userId={userId} onClose={() => setShowWatch(false)} />
       )}
       {active && userId && showTranslate && (
         <TranslateView userId={userId} onClose={() => setShowTranslate(false)} />

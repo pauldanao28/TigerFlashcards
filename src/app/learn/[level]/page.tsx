@@ -1,4 +1,6 @@
 "use client";
+import {useAuth} from "@/context/AuthContext";
+import {recordRoutineCompletion} from "@/lib/routineCountClient";
 
 import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
@@ -39,6 +41,8 @@ interface PatternScore {
 }
 
 export default function LearnLevelPage() {
+  const {user}=useAuth();
+  const [lessonDone,setLessonDone]=useState<Set<string>>(new Set());
   const params = useParams();
   const router = useRouter();
   const slug = (params?.level as string)?.toLowerCase() as LevelSlug;
@@ -168,6 +172,9 @@ export default function LearnLevelPage() {
                     </button>
                   </div>
                 )}
+                {userId && user?.id===userId && <button type="button" disabled={lessonDone.has(userId+":"+p.id)} onClick={async()=>{
+                  if(await recordRoutineCompletion(userId,"grammar_lesson",p.id))setLessonDone(previous=>new Set(previous).add(userId+":"+p.id));
+                }} className="mt-3 rounded-xl border border-indigo-200 px-3 py-2 text-xs font-bold text-indigo-700 disabled:opacity-50">{lessonDone.has(userId+":"+p.id)?"Lesson completed":"Finish lesson"}</button>}
               </div>
             );
           })

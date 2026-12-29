@@ -1,6 +1,7 @@
 import { supabase, createScopedReadClient } from "@/lib/supabase";
 import { scopedReadToken } from "@/lib/cardsCriticalRead";
 import { rememberStudyGoalIds, studyGoalDay } from "@/lib/dailyStudyGoal";
+import { countSourceChanged } from "@/lib/routineCountClient";
 
 // Each grade is an immutable event, unlike user_scores, where later grades
 // supersede earlier card totals. Persist BEFORE sending so a PWA close cannot
@@ -46,7 +47,7 @@ export function enqueueReview(
   const event: QueuedReview = {
     id: newUuid(), cardId, direction, passed, reviewedAt: new Date().toISOString(),
   };
-  return save(userId, [...queue, event]);
+  const persisted=save(userId, [...queue, event]);if(persisted)countSourceChanged(userId);return persisted;
 }
 
 function timeout<T>(input: PromiseLike<T>, ms: number): Promise<T> {
@@ -128,6 +129,7 @@ export function flushReviewQueue(userId: string): Promise<{ flushed: number; rem
     // Do not reconcile after EVERY graded card. Reconciliation takes a profile
     // row lock and can delay the ten-Pass award behind a queue of RPCs.
     // The goal-award path and manual Home sync explicitly reconcile after upload.
+    if(flushed)countSourceChanged(userId);
     return { flushed, remaining: readReviewQueue(userId).length };
   })();
   running.set(userId, task);

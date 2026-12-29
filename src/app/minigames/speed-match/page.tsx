@@ -1,4 +1,5 @@
 "use client";
+import {startRoutineRound,completeRoutineRound,type RoutineRound} from "@/lib/routineCountRound";
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -47,6 +48,8 @@ export default function SpeedMatchGame() {
   const [isRealMatch, setIsRealMatch] = useState(false);
   const [feedback, setFeedback] = useState<"correct" | "wrong" | null>(null);
   const cardsRef = useRef<Card[]>([]);
+  const round=useRef<RoutineRound|null>(null),unitIndex=useRef(-1);
+  const answerGuard=useRef(false);
   const processingRef = useRef(false);
 
   useEffect(() => {
@@ -71,6 +74,7 @@ export default function SpeedMatchGame() {
     const card = shuffled[0];
     const isMatch = Math.random() > 0.5;
     const english = isMatch ? card.english : shuffled[1].english;
+    unitIndex.current++;answerGuard.current=false;
     setCurrent(card);
     setShownEnglish(english);
     setIsRealMatch(isMatch);
@@ -79,13 +83,14 @@ export default function SpeedMatchGame() {
   }, []);
 
   const startGame = useCallback(() => {
+    round.current=startRoutineRound(userId??"");unitIndex.current=-1;answerGuard.current=false;
     setScore(0);
     setCombo(0);
     setTimeLeft(DURATION);
     setIsNewBest(false);
     setGameState("playing");
     spawnPair();
-  }, [spawnPair]);
+  }, [spawnPair,userId]);
 
   useEffect(() => {
     if (gameState !== "playing") return;
@@ -103,8 +108,11 @@ export default function SpeedMatchGame() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameState]);
 
+  const displayedUnit=unitIndex.current;
   const handleAnswer = (userSaysMatch: boolean) => {
-    if (processingRef.current || gameState !== "playing") return;
+    if (processingRef.current || gameState !== "playing"||!current||answerGuard.current) return;
+    answerGuard.current=true;
+    if(userId)completeRoutineRound(round.current,userId,displayedUnit,"speed_match");
     processingRef.current = true;
 
     const correct = userSaysMatch === isRealMatch;
@@ -120,7 +128,7 @@ export default function SpeedMatchGame() {
       setCombo(0);
     }
 
-    setTimeout(spawnPair, 380);
+    const expected=round.current;setTimeout(()=>{if(round.current===expected)spawnPair();}, 380);
   };
 
   const timerPct = (timeLeft / DURATION) * 100;

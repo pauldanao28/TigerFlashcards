@@ -1,5 +1,4 @@
 "use client";
-import {useRoutinePractice} from "@/context/RoutineTimeContext";
 import {useEffect,useMemo,useRef,useState} from "react";
 import {ArrowLeft,BookOpen,Plus,RotateCcw,SkipForward} from "lucide-react";
 import TappableText from "@/components/TappableText";
@@ -50,7 +49,6 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
   },[identity,userId,session.passage.text]);
   useEffect(()=>{if(!enabled){speech.stop();closeLookup();commit(setShadowLookup(cursorRef.current,false));}},[enabled]);
   const lookupOpen=!!lookup;
-  const {control:routineControl}=useRoutinePractice(userId,"speaking",enabled&&cursor.phase==="ready"&&!lookupOpen&&!adding,"long",identity);
   function focusables(scope:HTMLElement|null):HTMLElement[]{
     if(!scope)return [];
     return Array.from(scope.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], summary, [tabindex]:not([tabindex="-1"])'))
@@ -135,7 +133,6 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
         <div className="flex-1"><p className="text-xs font-black text-indigo-600">シャドーイング</p><h2 className="text-xl font-black text-slate-900">Shadowing</h2><p className="text-xs text-slate-500">{session.completed}/{session.target} full passage reads</p></div>
         <span className="rounded-xl bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-700">Sentence {sentences.length?cursor.index+1:0}/{sentences.length}</span>
       </div>
-      {routineControl}
     </header>
     <main className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
       <div className="mx-auto max-w-xl space-y-4">

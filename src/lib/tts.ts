@@ -30,8 +30,6 @@ export function setVoice(voiceId: VoiceId) {
 const cache = new Map<string, string>(); // key → objectURL
 const pending = new Map<string, Promise<string>>();
 let currentAudio: HTMLAudioElement | null = null;
-let playbackGeneration=0;
-let endCurrentPlayback:((cancelled?:boolean)=>void)|null=null;
 
 // Whether this user can reach Gemini TTS at all (admin/premium — free tier's daily
 // cap is 0, so free users always end up on the browser-speech fallback). Resolved
@@ -60,8 +58,6 @@ export function primeTtsEligibility(userId: string): Promise<boolean> {
 }
 
 export function stopTTS() {
-  playbackGeneration++;
-  endCurrentPlayback?.(true);endCurrentPlayback=null;
   if (currentAudio) {
     currentAudio.pause();
     currentAudio = null;
@@ -142,7 +138,7 @@ async function fetchAudio(text: string, voice?: string, isPreview?: boolean): Pr
   return url;
 }
 
-function speechSynthFallback(text: string, lang: string, rate = 0.85, onEnd?: () => void, onPlaybackState?: (playing:boolean)=>void, generation=playbackGeneration) {
+function speechSynthFallback(text: string, lang: string, rate = 0.85, onEnd?: () => void) {
   if (typeof window === "undefined" || !window.speechSynthesis) { onEnd?.(); return; }
   const synth = window.speechSynthesis;
   synth.resume();
@@ -153,10 +149,7 @@ function speechSynthFallback(text: string, lang: string, rate = 0.85, onEnd?: ()
   const voice = synth.getVoices().find((v) => v.lang === lang);
   if (voice) utter.voice = voice;
   let finished = false;
-  const state=(playing:boolean)=>{if(generation===playbackGeneration&&!finished)onPlaybackState?.(playing);};
-  const finish = () => { if (finished) return; state(false); finished = true; if(generation===playbackGeneration){endCurrentPlayback=null;onEnd?.();} };
-  endCurrentPlayback=cancelled=>{if(finished)return;onPlaybackState?.(false);finished=true;if(cancelled&&onPlaybackState)onEnd?.();};
-  utter.onstart=()=>state(true);utter.onresume=()=>state(true);utter.onpause=()=>state(false);
+  const finish = () => { if (finished) return; finished = true; onEnd?.(); };
   utter.onend = finish;
   utter.onerror = finish;
   synth.speak(utter);
@@ -169,14 +162,13 @@ function speechSynthFallback(text: string, lang: string, rate = 0.85, onEnd?: ()
 export async function playTTS(
   text: string,
   lang: "ja-JP" | "en-US" = "ja-JP",
-  opts: { onEnd?: () => void; onPlaybackState?: (playing:boolean)=>void; voice?: VoiceId; isPreview?: boolean } = {}
+  opts: { onEnd?: () => void; voice?: VoiceId; isPreview?: boolean } = {}
 ): Promise<void> {
   stopTTS();
-  const generation=playbackGeneration;
-  if (!text.trim()) {opts.onEnd?.();return;}
+  if (!text.trim()) return;
 
   if (lang === "en-US") {
-    speechSynthFallback(text, lang, 0.9, opts.onEnd, opts.onPlaybackState, generation);
+    speechSynthFallback(text, lang, 0.9, opts.onEnd);
     return;
   }
 
@@ -189,26 +181,21 @@ export async function playTTS(
   // still take the awaited-fetch-then-fallback path, which is the one Safari/iOS drops
   // silently. See primeTtsEligibility's comment for the full explanation.
   if (ttsEligible !== true) {
-    speechSynthFallback(text, lang, 0.85, opts.onEnd, opts.onPlaybackState, generation);
+    speechSynthFallback(text, lang, 0.85, opts.onEnd);
     return;
   }
 
   try {
     const url = await fetchAudio(text, opts.voice, opts.isPreview);
-    if(generation!==playbackGeneration)return;
     const audio = new Audio(url);
     currentAudio = audio;
     let finished = false;
-    const state=(playing:boolean)=>{if(generation===playbackGeneration&&!finished)opts.onPlaybackState?.(playing);};
     const finish = () => {
       if (finished) return;
-      state(false);finished=true;
+      finished = true;
       if (currentAudio === audio) currentAudio = null;
-      if(generation===playbackGeneration){endCurrentPlayback=null;opts.onEnd?.();}
+      opts.onEnd?.();
     };
-    endCurrentPlayback=cancelled=>{if(finished)return;opts.onPlaybackState?.(false);finished=true;if(cancelled&&opts.onPlaybackState)opts.onEnd?.();};
-    audio.addEventListener("playing",()=>state(true));
-    for(const event of ["pause","waiting","stalled","seeking"])audio.addEventListener(event,()=>state(false));
     audio.addEventListener("ended", finish, { once: true });
     audio.addEventListener("error", finish, { once: true });
     // Safety net matching speechSynthFallback's — a stalled/corrupt stream should
@@ -216,9 +203,6 @@ export async function playTTS(
     setTimeout(finish, 20000);
     await audio.play();
   } catch {
-    if(generation!==playbackGeneration)return;
-    endCurrentPlayback?.();endCurrentPlayback=null;
-    currentAudio?.pause();currentAudio=null;
-    speechSynthFallback(text, lang, 0.85, opts.onEnd, opts.onPlaybackState, generation);
+    speechSynthFallback(text, lang, 0.85, opts.onEnd);
   }
 }

@@ -3,6 +3,7 @@ import {useEffect,useRef,useState} from "react";
 import {supabase} from "./supabase";
 import {createReadAloudCoordinator,type SyncStatus} from "./readAloudSyncCoordinator";
 import {createReadAloudSupabaseTransport} from "./readAloudSyncSupabase";
+import {countSourceChanged} from "./routineCountClient";
 import {mutateOutbox} from "./readAloudSyncOutbox";
 import {legacyToSyncState,readLegacyBackup} from "./readAloudSyncLegacy";
 import {emptySyncState,type SyncState,type PendingIntent,type SyncIntent} from "./readAloudSyncState";
@@ -84,7 +85,13 @@ export function useReadAloudSync(userId:string){
     };
   },[userId,attempt]);
   return {view,latest,
-    mutate:async(intent:SyncIntent,retainConflict=false)=>coordinator.current?.mutate(intent,retainConflict)??false,
+    mutate:async(intent:SyncIntent,retainConflict=false,routineDay?:string)=>{
+      const instance=coordinator.current;
+      if(!instance)return false;
+      const accepted=await instance.mutate(intent,retainConflict,routineDay);
+      if(accepted&&routineDay!==undefined&&coordinator.current===instance)countSourceChanged(userId);
+      return accepted;
+    },
     resolve:async(expected:PendingIntent,replacement:SyncIntent)=>{if(!coordinator.current)throw Error("Sync unavailable");await coordinator.current.resolve(expected,replacement);},
     flush:()=>coordinator.current?.refresh(true)??Promise.resolve(),
     retry:()=>{if(coordinator.current)void coordinator.current.refresh(latest.current.pending.length>0);else setAttempt(n=>n+1);}

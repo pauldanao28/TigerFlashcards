@@ -1,5 +1,5 @@
 "use client";
-import { useRoutinePractice } from "@/context/RoutineTimeContext";
+import {startRoutineRound,completeRoutineRound,type RoutineRound} from "@/lib/routineCountRound";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import { notifyFriendsQuizDone } from "@/lib/push";
@@ -167,10 +167,10 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
   const [batchAdding, setBatchAdding] = useState(false);
   const [addedSummary, setAddedSummary] = useState<any[]>([]);
   const [showSummary, setShowSummary] = useState(false);
-  const {touch:routineTouch,control:routineControl}=useRoutinePractice(userId,productionMode&&translationDirection==="en-ja"?"speaking":"reading",phase==="quiz"&&quizCards.length>0&&!starting&&!feedbackLoading&&!error&&!feedbackError&&!lookup&&!backConfirm&&!showList&&!showSummary&&!batchAdding,productionMode?"long":"interactive");
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const WORD_LIST_KEY = `flashkado-word-list-${userId}`;
 
+  const routineRound=useRef<RoutineRound|null>(null);
   const scoringRef = useRef(false);
   const loadingRef = useRef(false);
   const readingScoreRef = useRef<number>(0);
@@ -325,6 +325,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
         return;
       }
 
+      routineRound.current=startRoutineRound(userId);
       setQuizCards(merged);
       setPhase("quiz");
     } catch (e) {
@@ -409,11 +410,12 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
   };
 
   const handleScore = async (passed: boolean) => {
-    routineTouch();
     if (scoringRef.current) return;
     scoringRef.current = true;
 
     const card = quizCards[currentIdx];
+    // Credit the submitted primary exercise once; an empty production prompt is skipped.
+    if (card && revealed && (!productionMode || writtenAnswer.trim())) completeRoutineRound(routineRound.current,userId,currentIdx,productionMode && translationDirection === "en-ja" ? "sentence_speak" : "sentence_read");
     const old = card.scores?.jp_to_en || { pass: 0, fail: 0, total: 0, percent: 0 };
     const newPass = passed ? old.pass + 1 : old.pass;
     const newFail = !passed ? old.fail + 1 : old.fail;
@@ -555,7 +557,6 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
         </div>
       </div>
 
-      {routineControl}
       {/* Intro */}
       {phase === "intro" && !error && (
         <div className="flex-1 flex flex-col items-center justify-center px-6 py-8 max-w-lg mx-auto w-full text-center gap-5">
@@ -743,7 +744,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
               <div className="mt-auto shrink-0 pb-safe">
                 {!revealed ? (
                   <button
-                    onClick={() => { routineTouch(); setRevealed(true); }}
+                    onClick={() => setRevealed(true)}
                     className="w-full py-4 bg-slate-800 text-white rounded-2xl font-black uppercase tracking-widest text-[11px] active:scale-95 transition-all shadow-sm"
                   >
                     Reveal Answer

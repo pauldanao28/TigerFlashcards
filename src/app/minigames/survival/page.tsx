@@ -1,4 +1,5 @@
 "use client";
+import {startRoutineRound,completeRoutineRound,type RoutineRound} from "@/lib/routineCountRound";
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { motion, AnimatePresence, useAnimation } from "framer-motion";
@@ -68,6 +69,8 @@ export default function SurvivalGame() {
   const comboRef = useRef(0);
   const correctCountRef = useRef(0);
   const cardsRef = useRef<Card[]>([]);
+  const round=useRef<RoutineRound|null>(null),unitIndex=useRef(-1);
+  const answerGuard=useRef(false);
   const queueRef = useRef<Card[]>([]);
   const gameStateRef = useRef<"idle" | "playing" | "over">("idle");
 
@@ -103,6 +106,7 @@ export default function SurvivalGame() {
     if (q.length === 0) q = shuffle(all);
     const [next, ...rest] = q;
     queueRef.current = rest;
+    unitIndex.current++;answerGuard.current=false;
     answeredRef.current = false;
     setAnswered(false);
     setFeedback(null);
@@ -112,6 +116,7 @@ export default function SurvivalGame() {
   }, []);
 
   const startGame = useCallback(() => {
+    round.current=startRoutineRound(userId??"");unitIndex.current=-1;answerGuard.current=false;
     livesRef.current = MAX_LIVES;
     scoreRef.current = 0;
     comboRef.current = 0;
@@ -127,7 +132,7 @@ export default function SurvivalGame() {
     setIsNewBest(false);
     setGameState("playing");
     spawnCard();
-  }, [spawnCard]);
+  }, [spawnCard,userId]);
 
   useEffect(() => {
     if (gameState !== "over" || !userId) return;
@@ -166,8 +171,11 @@ export default function SurvivalGame() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cardKey]);
 
+  const displayedUnit=unitIndex.current;
   const handleChoice = (choice: Card) => {
-    if (answeredRef.current || gameStateRef.current !== "playing" || !current) return;
+    if (answeredRef.current || gameStateRef.current !== "playing" || !current||answerGuard.current) return;
+    answerGuard.current=true;
+    if(userId)completeRoutineRound(round.current,userId,displayedUnit,"survival");
     answeredRef.current = true;
     controls.stop();
     setAnswered(true);
