@@ -1,4 +1,5 @@
 import { supabase } from "@/lib/supabase";
+import { createStudyScoreWriteSequencer } from "@/lib/studyScoreFence";
 
 // A pass/fail answer's own user_scores row is the one piece of study data that must
 // never be lost offline — it's the entire point of studying, and it's the input the
@@ -40,9 +41,9 @@ function makeId(): string {
 // wifi captive portal that never actively refuses the connection, just never
 // responds) the real upsert below could hang far longer than a user will wait
 // mid-review before this falls back to queuing it instead.
-function withTimeout<T>(promise: PromiseLike<T>, ms: number): Promise<T> {
+function withTimeout<T>(promise: PromiseLike<T>, ms: number,onTimeout:()=>void): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("offline queue: request timed out")), ms);
+    const timer = setTimeout(() => {onTimeout();reject(new Error("offline queue: request timed out"));}, ms);
     Promise.resolve(promise).then(
       (v) => { clearTimeout(timer); resolve(v); },
       (e) => { clearTimeout(timer); reject(e); },
@@ -50,6 +51,18 @@ function withTimeout<T>(promise: PromiseLike<T>, ms: number): Promise<T> {
   });
 }
 const REQUEST_TIMEOUT_MS = 6000;
+const scoreWrites=createStudyScoreWriteSequencer();
+const confirmed=new Map<string,QueuedScoreUpsert["payload"]>();
+const scoreKey=(userId:string,cardId:string)=>JSON.stringify([userId,cardId]);
+const isSuperseded=(older:QueuedScoreUpsert["payload"],newer:QueuedScoreUpsert["payload"])=>{
+  const a=Date.parse(older.updated_at),b=Date.parse(newer.updated_at);
+  return older.user_id===newer.user_id&&older.card_id===newer.card_id&&Number.isFinite(a)&&Number.isFinite(b)&&(a<b||
+    (a===b&&JSON.stringify(older.scores_json)===JSON.stringify(newer.scores_json)));
+};
+const postScore=(payload:QueuedScoreUpsert["payload"])=>{
+  const controller=new AbortController();
+  return withTimeout(supabase.from("user_scores").upsert(payload,{onConflict:"user_id,card_id"}).abortSignal(controller.signal),REQUEST_TIMEOUT_MS,()=>controller.abort());
+};
 
 export function readScoreQueue(userId: string): QueuedScoreUpsert[] {
   if (typeof window === "undefined") return [];
@@ -74,8 +87,11 @@ function enqueue(userId: string, payload: QueuedScoreUpsert["payload"]): number 
   // only the final scores_json needs to reach the server, not every intermediate
   // step, so this collapses by card_id instead of growing unboundedly across a
   // whole offline session.
+  const prior=queue.find(item=>item.payload.user_id===userId&&item.payload.card_id===payload.card_id)?.payload;
   const next = queue.filter((q) => q.payload.card_id !== payload.card_id);
-  next.push({ id: makeId(), payload });
+  const merged={...payload,...(payload.reflex_time_total_ms===undefined&&prior?.reflex_time_total_ms!==undefined?{reflex_time_total_ms:prior.reflex_time_total_ms}:{}),
+    ...(payload.reflex_attempts===undefined&&prior?.reflex_attempts!==undefined?{reflex_attempts:prior.reflex_attempts}:{})};
+  next.push({ id: makeId(), payload:merged });
   writeScoreQueue(userId, next);
   return next.length;
 }
@@ -90,32 +106,31 @@ function enqueue(userId: string, payload: QueuedScoreUpsert["payload"]): number 
 export async function upsertScoreOrQueue(
   userId: string,
   payload: QueuedScoreUpsert["payload"],
+  canSend:()=>boolean=()=>true,
 ): Promise<{ queued: boolean; pendingCount: number }> {
-  if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    return { queued: true, pendingCount: enqueue(userId, payload) };
-  }
-  try {
-    const { error } = await withTimeout(
-      supabase.from("user_scores").upsert(payload, { onConflict: "user_id,card_id" }),
-      REQUEST_TIMEOUT_MS,
-    );
-    if (error) {
-      return { queued: true, pendingCount: enqueue(userId, payload) };
+  if(payload.user_id!==userId)throw new Error("Study score account mismatch");
+  return scoreWrites.run(userId,payload.card_id,async()=>{
+    if (!canSend() || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+      return { queued:true,pendingCount:enqueue(userId,payload) };
     }
-    // This write just succeeded, which proves we're genuinely online right now —
-    // a good moment to catch up on anything still stuck from an earlier transient
-    // failure that never triggered an 'online' or visibility event (the connection
-    // never fully dropped, one request just happened to fail). NOT awaited —
-    // reconnecting after a long offline session could mean draining a whole
-    // flight's worth of backlog, and this one card's own grade shouldn't have to
-    // wait on all of that; the pendingCount below can be a card-grade or two stale
-    // until the next render-triggering event, which is a cosmetic gap, not a
-    // correctness one (nothing here is lost either way).
-    flushScoreQueue(userId).catch(() => {});
-    return { queued: false, pendingCount: readScoreQueue(userId).length };
-  } catch {
-    return { queued: true, pendingCount: enqueue(userId, payload) };
-  }
+    try {
+      const prior=readScoreQueue(userId).find(item=>item.payload.user_id===userId&&item.payload.card_id===payload.card_id)?.payload;
+      const outgoing={...payload,...(payload.reflex_time_total_ms===undefined&&prior?.reflex_time_total_ms!==undefined?{reflex_time_total_ms:prior.reflex_time_total_ms}:{}),
+        ...(payload.reflex_attempts===undefined&&prior?.reflex_attempts!==undefined?{reflex_attempts:prior.reflex_attempts}:{})};
+      const { error }=await postScore(outgoing);
+      if(error)return {queued:true,pendingCount:enqueue(userId,outgoing)};
+      // The latest confirmed cumulative score supersedes queued older totals
+      // for this exact card. Never replay an older queue row after this write.
+      confirmed.set(scoreKey(userId,payload.card_id),outgoing);
+      const latest=readScoreQueue(userId);
+      const remaining=latest.filter(entry=>!isSuperseded(entry.payload,outgoing));
+      if(remaining.length!==latest.length)writeScoreQueue(userId,remaining);
+      if(canSend())void flushScoreQueue(userId,canSend).catch(()=>{});
+      return {queued:false,pendingCount:readScoreQueue(userId).length};
+    }catch{
+      return {queued:true,pendingCount:enqueue(userId,payload)};
+    }
+  });
 }
 
 /**
@@ -132,27 +147,32 @@ export async function upsertScoreOrQueue(
  * running enqueues independently via the same read-modify-write pattern, and
  * writing back a stale snapshot taken at the start would silently erase it.
  */
-export async function flushScoreQueue(userId: string): Promise<{ flushed: number; remaining: number }> {
-  const queue = readScoreQueue(userId);
-  const flushedIds = new Set<string>();
-  for (const entry of queue) {
-    try {
-      const { error } = await withTimeout(
-        supabase.from("user_scores").upsert(entry.payload, { onConflict: "user_id,card_id" }),
-        REQUEST_TIMEOUT_MS,
-      );
-      if (error) {
-        console.error(`Offline queue: server rejected card ${entry.payload.card_id}, leaving it queued:`, error.message);
-        continue;
+export async function flushScoreQueue(userId:string,canSend:()=>boolean=()=>true):Promise<{flushed:number;remaining:number}>{
+  const queue=readScoreQueue(userId);
+  let flushed=0;
+  for(const entry of queue){
+    if(!canSend())break;
+    const result=await scoreWrites.run(userId,entry.payload.card_id,async()=>{
+      if(!canSend())return "stop";
+      // Another grade/flush may have replaced or acknowledged this queued ID
+      // while we were waiting for the same-card write lock.
+      const live=readScoreQueue(userId).find(item=>item.id===entry.id);
+      if(!live||live.payload.user_id!==userId)return "skip";
+      const newer=confirmed.get(scoreKey(userId,live.payload.card_id));
+      if(newer&&isSuperseded(live.payload,newer)){
+        writeScoreQueue(userId,readScoreQueue(userId).filter(item=>item.id!==live.id));
+        return "skip";
       }
-      flushedIds.add(entry.id);
-    } catch {
-      break;
-    }
+      try{
+        const {error}=await postScore(live.payload);
+        if(error){console.error("Offline queue: server rejected card "+live.payload.card_id+", leaving it queued:",error.message);return "skip";}
+        confirmed.set(scoreKey(userId,live.payload.card_id),live.payload);
+        writeScoreQueue(userId,readScoreQueue(userId).filter(item=>item.id!==live.id));
+        return "flushed";
+      }catch{return "stop";}
+    });
+    if(result==="stop")break;
+    if(result==="flushed")flushed++;
   }
-  if (flushedIds.size > 0) {
-    const latest = readScoreQueue(userId);
-    writeScoreQueue(userId, latest.filter((e) => !flushedIds.has(e.id)));
-  }
-  return { flushed: flushedIds.size, remaining: readScoreQueue(userId).length };
+  return {flushed,remaining:readScoreQueue(userId).length};
 }
