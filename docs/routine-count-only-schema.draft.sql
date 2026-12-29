@@ -1,0 +1,61 @@
+-- DRAFT ONLY: new count-only owner tables/functions; no live apply.
+begin;
+create table public.routine_count_receipts(
+ user_id uuid not null references auth.users(id) on delete cascade,
+ source text not null check(source in ('kana','speed_match','survival','kanji_rain','grammar_quiz','grammar_lesson','sentence_read','conversation_jp_en','reader','read_aloud_understood','listening_quiz','listen_pick','watch','conversation_en_jp','sentence_speak','read_aloud_repeat','real_life')),
+ unit_id text not null check(char_length(unit_id) between 1 and 240 and unit_id !~ '[[:cntrl:]]'),
+ study_date date not null,
+ primary key(user_id,source,unit_id)
+);
+create index routine_count_receipts_day on public.routine_count_receipts(user_id,study_date);
+alter table public.routine_count_receipts enable row level security;
+revoke all on public.routine_count_receipts from public,anon,authenticated;
+grant select,insert on public.routine_count_receipts to authenticated;
+create policy routine_count_receipt_read on public.routine_count_receipts for select to authenticated using((select auth.uid())=user_id);
+create policy routine_count_receipt_insert on public.routine_count_receipts for insert to authenticated with check((select auth.uid())=user_id and study_date<=(now() at time zone 'Asia/Singapore')::date);
+
+create table public.routine_count_targets(
+ user_id uuid primary key references auth.users(id) on delete cascade,
+ revision bigint not null default 1 check(revision between 1 and 9007199254740991),
+ vocabulary smallint not null check(vocabulary between 0 and 100),
+ grammar smallint not null check(grammar between 0 and 100),
+ reading smallint not null check(reading between 0 and 100),
+ listening smallint not null check(listening between 0 and 100),
+ speaking smallint not null check(speaking between 0 and 100)
+);
+alter table public.routine_count_targets enable row level security;
+revoke all on public.routine_count_targets from public,anon,authenticated;
+grant select,insert on public.routine_count_targets to authenticated;
+grant update(revision,vocabulary,grammar,reading,listening,speaking) on public.routine_count_targets to authenticated;
+create policy routine_count_targets_read on public.routine_count_targets for select to authenticated using((select auth.uid())=user_id);
+create policy routine_count_targets_insert on public.routine_count_targets for insert to authenticated with check((select auth.uid())=user_id and revision=1);
+create policy routine_count_targets_update on public.routine_count_targets for update to authenticated using((select auth.uid())=user_id) with check((select auth.uid())=user_id);
+
+-- Read summary from existing immutable Study/Reflex grade events and finalized
+-- rescue rounds. No duplicate grade/score writes. Pending queue IDs must be
+-- independently reconciled against server receipts in the next client slice.
+create function public.routine_count_summary(p_day date)
+returns table(vocabulary bigint,grammar bigint,reading bigint,listening bigint,speaking bigint)
+language sql stable security invoker set search_path=pg_catalog as $$
+ with receipt_counts as (
+  select
+   count(*) filter(where source in ('kana','speed_match','survival','kanji_rain')) as vocabulary,
+   count(*) filter(where source in ('grammar_quiz','grammar_lesson')) as grammar,
+   count(*) filter(where source in ('sentence_read','conversation_jp_en','reader','read_aloud_understood')) as reading,
+   count(*) filter(where source in ('listening_quiz','listen_pick','watch')) as listening,
+   count(*) filter(where source in ('conversation_en_jp','sentence_speak','read_aloud_repeat','real_life')) as speaking
+  from public.routine_count_receipts where user_id=(select auth.uid()) and study_date=p_day
+ ), grades as (
+  select count(*) as n from public.study_review_events
+  where user_id=(select auth.uid())
+  and reviewed_at >= (p_day::timestamp at time zone 'Asia/Singapore')
+  and reviewed_at < ((p_day+1)::timestamp at time zone 'Asia/Singapore')
+ ), rescue as (
+  select coalesce(sum(cardinality(completed_card_ids)),0)::bigint as n
+  from public.weak_rescue_rounds where user_id=(select auth.uid()) and study_date=p_day
+ )
+ select receipt_counts.vocabulary + grades.n + rescue.n,receipt_counts.grammar,receipt_counts.reading,receipt_counts.listening,receipt_counts.speaking from receipt_counts,grades,rescue
+$$;
+revoke all on function public.routine_count_summary(date) from public,anon,authenticated;
+grant execute on function public.routine_count_summary(date) to authenticated;
+commit;

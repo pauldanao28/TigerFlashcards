@@ -1,0 +1,13 @@
+# Count-only routine draft checkpoint
+
+Owner-approved count-only scope replaces the superseded time-tracking candidate. The branch starts from verified live 7dc4474; previous time-based draft remains untouched. Existing #3 ten-pass daily streak and #4 Weak Words rescue are extracted from reviewed code without active-time hooks or time migrations. The existing reviewed rescue migration is preserved; no database apply.
+
+This checkpoint adds inactive count model, unique receipt keys, owner/day separated local outbox, daily target defaults, and additive SQL concept. No app imports, no count UI or new network operation yet. Count model tests are committed but execution pending because local executor is not available; SQL draft still requires isolated tests and official migration creation. Not release-ready.
+
+## Next slices
+- Audit exact Study/Reflex immutable review event semantics, retain ten-pass streak separately. Read existing events without extra writes. For Weak Words use finalized round completed IDs, not extra per-grade receipts. Reconcile pending event IDs to avoid counted twice on ACK. Existing results or source-specific IDs required, exclude historical backfill.
+- Add bounded, retry-safe authenticated transport (original account JWT, lifetime generation/abort, one dirty flight, exact canonical ACK, no empty/offline writes, cap/timeout/backoff, no per-tap RPC). Batched upsert ignore duplicate key; read exact canonical receipt day.
+- Handle cross-device replay canonical day conflict explicitly; don't falsely acknowledge changed payload; don't optimistically count a known already-completed unit. Retain confirmed identities until safe server dedupe.
+- Owner-scoped targets revision CAS with user-directed goal saves only; progress bars show counts not time. Default 10/5/5/5/3; 0 disables target. Keep existing theme.
+- Wire each approved source with explicit stable completion ID. Reader and Grammar Learn need explicit finish; Watch uses actual video plus deliberately finished meaningful section (same section replay never counts); Read Aloud repeat and Shadowing share passage+repeat identity, comprehension once per passage; conversation turn direction one primary; real-life explicit finish after reveal; quiz question/round actual grade; Kana and applicable games only real scored answers. No utility, Color Focus, Sensei generic chat, open/flip/playback/reveal alone. No microphone, provider, #5.
+- Independent source coverage, persistence, owner/SG midnight, source identity, replay, concurrency/ACK, bounded I/O, SQL RLS and full mobile build before exact release. Existing migrations and live provider remain untouched.
