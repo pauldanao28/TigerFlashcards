@@ -5,7 +5,8 @@ import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
 import { FlashcardData, KanjiMnemonic } from "@/lib/types";
 import { authedFetch } from "@/lib/authedFetch";
-import { supabase } from "@/lib/supabase";
+import { supabase, createScopedReadClient } from "@/lib/supabase";
+import { settleBeforeAbort } from "@/lib/cardsCriticalRead";
 import { createCardsRequestGate, appendUniqueCards } from "@/lib/cardsRequests";
 import { useAuth } from "@/context/AuthContext";
 import { normalizeDisplayName } from "@/lib/profileName";
@@ -99,7 +100,8 @@ export default function StatsPage() {
 }
 
 function StatsContent() {
-  const { user, profileName, rememberProfileName } = useAuth();
+  const { user, profileName, rememberProfileName, getReadAccessToken } = useAuth();
+  const cardsRead = useMemo(() => createScopedReadClient(() => getReadAccessToken(user?.id ?? "")), [user?.id, getReadAccessToken]);
   const displayProfileName = profileName || normalizeDisplayName(user?.user_metadata?.full_name) ||
     normalizeDisplayName(user?.user_metadata?.name) || "Learner";
   const active = usePathname() === "/stats";
@@ -265,6 +267,12 @@ function StatsContent() {
     forceFreshCardsRef.current = true;
     setCardsRetryAttempt(n => n + 1);
   };
+  useEffect(() => {
+    if (!active || !cardsLoadError) return;
+    const reconnect = () => retryCards();
+    window.addEventListener("online", reconnect);
+    return () => window.removeEventListener("online", reconnect);
+  }, [active, cardsLoadError]);
   // Re-checks (not just reads) on every visit — a cheap idempotent RPC call, kept
   // here (even though Badges no longer displays on this page) so someone who opens
   // Cards before ever visiting Home still gets prompt awarding; Home and StudyView's
@@ -342,7 +350,7 @@ function StatsContent() {
     });
     void (async () => {
       try {
-        const deck = await fetchDefaultDeck(deckController.signal);
+        const deck = await settleBeforeAbort(fetchDefaultDeck(deckController.signal), deckController.signal);
         if (cancelled) return;
         if (!deck) {
           clearDeckSnapshot();
@@ -472,15 +480,16 @@ function StatsContent() {
     if (!user) return null;
     // Avoid .single() on a default-only lookup: older accounts can have a
     // perfectly usable deck without is_default = true.
-    const { data, error } = await supabase
-      .from("decks")
-      .select("id, title")
-      .eq("user_id", user.id)
-      .order("is_default", { ascending: false })
-      .limit(1)
-      .abortSignal(signal);
+    const { data, error } = await cardsRead
+      .from("decks").select("id, title")
+      .eq("user_id", user.id).eq("is_default", true).limit(1).abortSignal(signal);
     if (error) throw error;
-    return data?.[0] ?? null;
+    if (data?.[0]) return data[0];
+    // Older accounts may have no marked default. Only then perform a fallback lookup.
+    const fallback = await cardsRead.from("decks").select("id, title")
+      .eq("user_id", user.id).order("id",{ascending:true}).limit(1).abortSignal(signal);
+    if (fallback.error) throw fallback.error;
+    return fallback.data?.[0] ?? null;
   };
 
   // "Struggling Today" — cards graded Fail at least DAILY_STRUGGLE_THRESHOLD times today
@@ -614,14 +623,14 @@ function StatsContent() {
     try {
       const PAGE_SIZE = 30;
       // Ask for one extra link to learn whether See more is available.
-      const { data: links, error: linksError } = await supabase
+      const { data: links, error: linksError } = await settleBeforeAbort(cardsRead
         .from("deck_cards")
         .select("card_id, added_at")
         .eq("deck_id", deckId)
         .order("added_at", { ascending: false })
         .order("card_id", { ascending: true })
         .range(offset, offset + PAGE_SIZE)
-        .abortSignal(signal);
+        .abortSignal(signal), signal);
       if (linksError) throw linksError;
       if (!cardsRequestGate.isCurrent(ticket)) return;
       if (signal.aborted) throw new Error("Cards request timed out.");
@@ -630,14 +639,14 @@ function StatsContent() {
       const ids = page.map(link => link.card_id);
       let batch: FlashcardData[] = [];
       if (ids.length) {
-        const [cardRes, scoreRes] = await Promise.all([
-          supabase.from("master_cards").select("*")
+        const [cardRes, scoreRes] = await settleBeforeAbort(Promise.all([
+          cardsRead.from("master_cards").select("*")
             .in("id", ids).abortSignal(signal),
-          supabase.from("user_scores")
+          cardsRead.from("user_scores")
             .select("card_id, scores_json, is_priority, prioritized_at, reflex_time_total_ms, reflex_attempts, updated_at")
             .eq("user_id", userId).in("card_id", ids)
             .abortSignal(signal),
-        ]);
+        ]), signal);
         if (cardRes.error) throw cardRes.error;
         if (scoreRes.error) throw scoreRes.error;
         const byCard = new Map((cardRes.data ?? []).map(card => [card.id, card]));
@@ -2573,7 +2582,7 @@ function StatsContent() {
 
           {!showInitialSkeleton && cards.length === 0 && !cardsLoadError && initLoading && (
             <p className="mb-5 text-center text-xs text-slate-500" role="status">
-              Fetching your first 30 cards… You can use the other Cards controls meanwhile.
+              Fetching your first 30 cards… <button type="button" onClick={retryCards} className="ml-1 font-bold text-indigo-600 underline">Retry now</button>
             </p>
           )}
                     {/* List Views (Mobile & Desktop) */}
