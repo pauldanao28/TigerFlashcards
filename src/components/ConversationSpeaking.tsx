@@ -1,4 +1,6 @@
 "use client";
+import { useAuth } from "@/context/AuthContext";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 import { useEffect, useRef, useState } from "react";
 import { X, Mic, Square, Loader2, RotateCcw } from "lucide-react";
 import { authedFetch } from "@/lib/authedFetch";
@@ -39,6 +41,8 @@ export default function ConversationSpeaking({ onClose }: { onClose: () => void 
   const [attempts, setAttempts] = useState(0);
   const [correct, setCorrect] = useState(0);
   const [done, setDone] = useState(false);
+  const {user}=useAuth();
+  const {control:routineControl}=useRoutinePractice(user?.id,direction==="en-ja"?"speaking":"reading",turns.length>0&&!done&&!loading&&!checking&&!error,"long",direction);
   const recognizer = useRef<Recognizer | null>(null);
   useEffect(() => () => { recognizer.current?.stop(); }, []);
 
@@ -106,6 +110,7 @@ export default function ConversationSpeaking({ onClose }: { onClose: () => void 
           <div><p className="text-[10px] font-black uppercase tracking-widest text-indigo-600">Japanese speaking</p><h2 className="text-2xl font-black">Conversation Speaking</h2></div>
           <button type="button" onClick={onClose} aria-label="Close conversation speaking" className="p-3 rounded-full bg-white border border-slate-200"><X size={20}/></button>
         </div>
+        {routineControl}
         {!turns.length ? (
           <div className="space-y-5">
             <p className="text-sm text-slate-600">Practise a connected conversation, one spoken Japanese response at a time. Your settings start with Restaurant · N4 · Mixed.</p>

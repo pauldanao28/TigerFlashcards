@@ -272,7 +272,7 @@ function QuizzesInner() {
         <TranslateView userId={userId} onClose={() => setShowTranslate(false)} />
       )}
       {active && userId && showWeakWords && (
-        <WeakWordsQuiz userId={userId} isAdmin={isAdmin} onClose={() => setShowWeakWords(false)} />
+        <WeakWordsQuiz key={userId} userId={userId} isAdmin={isAdmin} onClose={() => setShowWeakWords(false)} />
       )}
     </div>
   );

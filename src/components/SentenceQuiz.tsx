@@ -1,4 +1,5 @@
 "use client";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import { notifyFriendsQuizDone } from "@/lib/push";
@@ -166,6 +167,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
   const [batchAdding, setBatchAdding] = useState(false);
   const [addedSummary, setAddedSummary] = useState<any[]>([]);
   const [showSummary, setShowSummary] = useState(false);
+  const {touch:routineTouch,control:routineControl}=useRoutinePractice(userId,productionMode&&translationDirection==="en-ja"?"speaking":"reading",phase==="quiz"&&quizCards.length>0&&!starting&&!feedbackLoading&&!error&&!feedbackError&&!lookup&&!backConfirm&&!showList&&!showSummary&&!batchAdding,productionMode?"long":"interactive");
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const WORD_LIST_KEY = `flashkado-word-list-${userId}`;
 
@@ -407,6 +409,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
   };
 
   const handleScore = async (passed: boolean) => {
+    routineTouch();
     if (scoringRef.current) return;
     scoringRef.current = true;
 
@@ -552,6 +555,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
         </div>
       </div>
 
+      {routineControl}
       {/* Intro */}
       {phase === "intro" && !error && (
         <div className="flex-1 flex flex-col items-center justify-center px-6 py-8 max-w-lg mx-auto w-full text-center gap-5">
@@ -739,7 +743,7 @@ export default function SentenceQuiz({ userId, isAdmin = false, onClose }: Sente
               <div className="mt-auto shrink-0 pb-safe">
                 {!revealed ? (
                   <button
-                    onClick={() => setRevealed(true)}
+                    onClick={() => { routineTouch(); setRevealed(true); }}
                     className="w-full py-4 bg-slate-800 text-white rounded-2xl font-black uppercase tracking-widest text-[11px] active:scale-95 transition-all shadow-sm"
                   >
                     Reveal Answer

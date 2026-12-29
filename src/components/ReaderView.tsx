@@ -1,4 +1,5 @@
 "use client";
+import { useRoutinePractice } from "@/context/RoutineTimeContext";
 import SourceStudy from "@/components/SourceStudy";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -295,6 +296,7 @@ export default function ReaderView({ userId, onClose }: { userId: string; onClos
 
   // ── Explain this sentence (AI) — `pos` indexes speakable sentences; ‹ › step through them ──
   const { explain, openExplain, closeExplain } = useLineExplain(userId);
+  const {control:routineControl}=useRoutinePractice(userId,"reading",phase==="reading"&&!!passage&&!generating&&!asking&&!error&&!lookup&&!explain&&!reviewMaterialId,"long",passage);
   const explainSentence = (pos: number) => {
     const i = speakable[pos];
     if (i === undefined) return;
@@ -353,6 +355,7 @@ export default function ReaderView({ userId, onClose }: { userId: string; onClos
         </div>
       </div>
 
+      {routineControl}
       {/* INPUT PHASE */}
       {phase === "input" && (
         <div className="flex-1 overflow-y-auto px-5 py-6 max-w-xl mx-auto w-full">
