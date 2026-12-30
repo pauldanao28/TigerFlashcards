@@ -73,7 +73,7 @@ test("actual source SELECT and overlay entry wiring; exact accounts; all writes 
  assert.match(s,/\.eq\("direction",scope.direction\)/);
  assert.match(s,/createScopedReadClient\(async\(\)=>/);
  assert.match(s,/historyReadAllowed\(scope.account\)/);
- assert.match(s,/recentCardReviews\?\.account === user\?\.id/);
+ assert.match(s,/recentCardReviews !== null && recentCardReviews\.account === user\.id && recentCardReviews\.cardId === currentCard\.id/);
  assert.match(s,/const reviewSaved = enqueueReview\(user.id, currentCard.id, mode, isPass\);/);
  assert.ok(s.indexOf("recentReviewCache.current.observeQueued(user.id,readReviewQueue(user.id).filter",s.indexOf("const reviewSaved = enqueueReview"))<s.indexOf("void flushReviewQueue(user.id).then",s.indexOf("const reviewSaved = enqueueReview")));
  assert.match(s,/supabase\.rpc\("increment_daily_review"/);assert.match(s,/supabase\.rpc\("record_daily_struggle"/);assert.match(s,/beginGradeWrite\(scoreScope/);
@@ -104,7 +104,9 @@ test("cold failure retains null without false zeros and explicit manual retry ma
 });
 test("source renders explicit cold Retry under current scope, label expiry is UI-only",()=>{
  const s=readFileSync(new URL("../src/components/StudyView.tsx",import.meta.url),"utf8");
- assert.match(s,/historyScopeRef.current\?\.account === user\?\.id/);
+ assert.match(s,/user\?\.id && historyScopeRef\.current !== null && historyScopeRef\.current\.account === user\.id/);
+ assert.match(s,/historyScopeRef\.current\.cardId === currentCard\.id && historyScopeRef\.current\.direction === currentReviewDirection/);
+ assert.match(s,/recentCardReviews\.direction === currentReviewDirection/);
  assert.match(s,/Retry history<\/button>/);
  assert.match(s,/recentCardReviews\.fresh\?"Last 10 confirmed reviews":"Known recent reviews"/);
  assert.match(s,/cache\.suspend\(\);publish\(cache\.peek\(scope\)\)/);
