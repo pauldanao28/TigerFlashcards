@@ -86,12 +86,56 @@ export function speak(text: string, lang: "ja-JP" | "en-US" = "ja-JP") {
 // browsers, so the previous one is detached before it's cancelled.
 let currentUtter: SpeechSynthesisUtterance | null = null;
 
+// An empty roster is ambiguous: Web Speech may enumerate voices asynchronously.
+export type JapaneseVoiceAvailability = "available" | "unknown" | "not-listed" | "unsupported";
+function japaneseVoiceInventory(synth: SpeechSynthesis): { availability: JapaneseVoiceAvailability; voice?: SpeechSynthesisVoice } {
+  let voices: SpeechSynthesisVoice[];
+  try { voices = synth.getVoices(); } catch { return { availability: "unknown" }; }
+  if (!voices.length) return { availability: "unknown" };
+  const japanese = voices.filter(v => /^ja(?:[-_]|$)/i.test(v.lang));
+  if (!japanese.length) return { availability: "not-listed" };
+  const exact = (v: SpeechSynthesisVoice) => /^ja[-_]jp$/i.test(v.lang);
+  const voice = japanese.find(v => exact(v) && v.localService)
+    ?? japanese.find(v => v.localService)
+    ?? japanese.find(exact)
+    ?? japanese[0];
+  return { availability: "available", voice };
+}
+export function getJapaneseVoiceAvailability(): JapaneseVoiceAvailability {
+  if (typeof window === "undefined" || !window.speechSynthesis || typeof SpeechSynthesisUtterance === "undefined") return "unsupported";
+  return japaneseVoiceInventory(window.speechSynthesis).availability;
+}
+export function watchJapaneseVoiceAvailability(onChange: (availability: JapaneseVoiceAvailability) => void): () => void {
+  const refresh = () => onChange(getJapaneseVoiceAvailability());
+  if (typeof window === "undefined" || !window.speechSynthesis) {
+    refresh();
+    return () => {};
+  }
+  const synth = window.speechSynthesis;
+  // Listen first, then enumerate. Never speak on this asynchronous callback:
+  // Replay must remain an explicit user gesture (notably iOS/PWA).
+  synth.addEventListener?.("voiceschanged", refresh);
+  window.addEventListener("focus", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  refresh();
+  return () => {
+    synth.removeEventListener?.("voiceschanged", refresh);
+    window.removeEventListener("focus", refresh);
+    document.removeEventListener("visibilitychange", refresh);
+  };
+}
+
 export function speakSentence(text: string, { rate = 1, onEnd, onError, requireJapaneseVoice=false }: { rate?: number; onEnd?: () => void; onError?: () => void; requireJapaneseVoice?: boolean } = {}):boolean {
   if (typeof window === "undefined" || !window.speechSynthesis || typeof SpeechSynthesisUtterance==="undefined") return false;
   const synth = window.speechSynthesis;
   stopSentence();
-  const voice = synth.getVoices().find((v) => requireJapaneseVoice?(/^ja(?:-|$)/i.test(v.lang)):v.lang === "ja-JP");
-  if(requireJapaneseVoice&&!voice)return false;
+  // Strict Shadowing never explicitly chooses a non-Japanese voice. When
+  // the roster is empty/unknown, let the browser select its language default
+  // with ja-JP on this SAME gesture. A real error/watchdog is handled by the
+  // Shadowing controller; enumeration alone is not proof of missing speech.
+  const inventory = requireJapaneseVoice ? japaneseVoiceInventory(synth) : null;
+  if (inventory?.availability === "not-listed") return false;
+  const voice = inventory ? inventory.voice : synth.getVoices().find(v => v.lang === "ja-JP");
   synth.resume();
   const utter = new SpeechSynthesisUtterance(text);
   utter.lang = "ja-JP";
@@ -100,7 +144,15 @@ export function speakSentence(text: string, { rate = 1, onEnd, onError, requireJ
   utter.onend = () => { if (currentUtter === utter) { currentUtter = null; onEnd?.(); } };
   utter.onerror = () => { if (currentUtter===utter){currentUtter=null;onError?.();} };
   currentUtter = utter;
-  synth.speak(utter);
+  try { synth.speak(utter); }
+  catch (error) {
+    if (currentUtter === utter) {
+      currentUtter = null;
+      utter.onend = null;
+      utter.onerror = null;
+    }
+    throw error;
+  }
   return true;
 }
 
