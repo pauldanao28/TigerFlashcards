@@ -79,7 +79,7 @@ SELECT flash_fixture.assert_true((SELECT revision=2 FROM flash_study_batch_priva
 -- passes rule can consume these rows. No synthetic seed history increments.
 SELECT jsonb_build_array(flash_fixture.event(5200,100,1,'grade','jp_to_en',true,20,3,'2026-12-27T15:59:59.000Z')) ||
  (SELECT jsonb_agg(flash_fixture.event(5200+i,100+i,1,'grade','jp_to_en',true,20,3,
-  to_char('2026-12-27T16:00:00Z'::timestamptz+((i-1)*interval '1 second') AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) ORDER BY i) FROM generate_series(1,10) i)
+  to_char(('2026-12-27T16:00:00Z'::timestamptz+((i-1)*interval '1 second')) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) ORDER BY i) FROM generate_series(1,10) i)
  AS value \gset streak_
 SET ROLE authenticated;
 SELECT set_config('request.jwt.claim.sub',flash_fixture.id(1)::text,false) IS NOT NULL;
