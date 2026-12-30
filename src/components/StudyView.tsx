@@ -3371,9 +3371,9 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                   <span className="whitespace-nowrap">
                     {currentCard.scores?.[language === "jp" ? "jp_to_en" : "en_to_jp"]?.percent || 0}% {t.accuracy}
                   </span>
-                  {historyScopeRef.current?.account === user?.id && historyScopeRef.current?.cardId === currentCard.id &&
-                    historyScopeRef.current?.direction === currentReviewDirection && (
-                    recentCardReviews?.account === user?.id && recentCardReviews.cardId === currentCard.id &&
+                  {user?.id && historyScopeRef.current !== null && historyScopeRef.current.account === user.id &&
+                    historyScopeRef.current.cardId === currentCard.id && historyScopeRef.current.direction === currentReviewDirection && (
+                    recentCardReviews !== null && recentCardReviews.account === user.id && recentCardReviews.cardId === currentCard.id &&
                     recentCardReviews.direction === currentReviewDirection ? (
                     <button type="button" className="inline-flex items-center gap-1" onClick={()=>setRecentReviewVersion(v=>v+1)}
                       aria-label={`Refresh recent reviews. ${recentCardReviews.fresh?"Last confirmed":"Known"} ${recentCardReviews.results.length} reviews, oldest to newest: ${recentCardReviews.results.map(p => p ? "correct" : "incorrect").join(", ") || "none"}${recentCardReviews.pending?". Local reviews awaiting server verification.":""}`}
