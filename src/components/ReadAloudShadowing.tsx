@@ -7,7 +7,7 @@ import {useAppAlert} from "@/context/AlertContext";
 import {useWordMining} from "@/hooks/useWordMining";
 import {useWordLookup} from "@/hooks/useWordLookup";
 import {queuePendingWords} from "@/lib/pendingWords";
-import {speakSentence,stopSentence} from "@/lib/tts";
+import {speakSentence,stopSentence,getJapaneseVoiceAvailability,watchJapaneseVoiceAvailability,type JapaneseVoiceAvailability} from "@/lib/tts";
 import {createShadowCursor,advanceShadowCursor,settleShadowPass,restartShadowPass,setShadowLookup,shadowingSentences,createShadowSpeech,shadowFocusTarget,type ShadowCursor} from "@/lib/shadowingSession";
 import type {ReadAloudSession} from "@/lib/readAloudSession";
 
@@ -18,6 +18,7 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
   const cursorRef=useRef(cursor);
   const [rate,setRate]=useState<1|0.75>(1);
   const [speechState,setSpeechState]=useState<"idle"|"playing"|"unavailable">("idle");
+  const [voiceAvailability,setVoiceAvailability]=useState<JapaneseVoiceAvailability>("unknown");
   const [statusReady,setStatusReady]=useState(false);
   const [statusError,setStatusError]=useState(false);
   const [message,setMessage]=useState("");
@@ -47,6 +48,7 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
   // The parent keys this component by account, passage ID and epoch.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[identity,userId,session.passage.text]);
+  useEffect(()=>watchJapaneseVoiceAvailability(setVoiceAvailability),[]);
   useEffect(()=>{if(!enabled){speech.stop();closeLookup();commit(setShadowLookup(cursorRef.current,false));}},[enabled]);
   const lookupOpen=!!lookup;
   function focusables(scope:HTMLElement|null):HTMLElement[]{
@@ -84,6 +86,7 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
   },[lookupOpen,enabled,cursor.phase]);
   function replay(){
     const current=cursorRef.current;if(!live()||current.lookup||current.phase!=="ready"||!sentences[current.index])return;
+    setVoiceAvailability(getJapaneseVoiceAvailability());
     speech.replay(sentences[current.index],rate);
   }
   async function next(expectedIndex:number){
@@ -141,8 +144,11 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
         <article className="rounded-2xl border bg-white p-5 space-y-2">
           <p lang="ja" className="whitespace-pre-wrap break-words text-2xl font-semibold leading-loose text-slate-900"><TappableText text={active} keyPrefix={identity+":"+cursor.index} onWordTap={tapWord} getStatus={statusReady?mining.getVerifiedWordStatus:undefined}/></p>
           {!sentences.length&&<p className="text-sm text-slate-600">No speakable sentence found. Return to Read Aloud to practise the passage.</p>}
-          {speechState==="playing"&&<p role="status" className="text-xs text-indigo-600">Playing this sentence…</p>}
-          {speechState==="unavailable"&&<p role="status" className="text-sm text-amber-700">Japanese device speech unavailable. You can continue reading silently or use Read Aloud.</p>}
+          {speechState==="playing"&&<p role="status" className="text-xs text-indigo-600">Trying Japanese playback…</p>}
+          {speechState==="unavailable"&&<div role="status" className="text-sm text-amber-700 space-y-1">
+            <p>{voiceAvailability==="unsupported"?"This browser does not support device speech.":voiceAvailability==="not-listed"?"Japanese speech is not listed by this browser yet.":voiceAvailability==="unknown"?"Japanese voice is still unavailable or loading.":"Japanese audio did not play."} Tap Replay to try again.</p>
+            <p>If Japanese audio still does not play, check your device’s text-to-speech voice settings (on Android: Settings → Accessibility → Text-to-speech output → install Japanese voice data), then reopen Flashkado. You can continue reading silently or use Read Aloud.</p>
+          </div>}
         </article>
         {cursor.phase==="complete"&&<div role="status" className="rounded-xl bg-emerald-50 p-4 text-sm font-bold text-emerald-800">One full passage read saved. {finished?"Repeat goal complete!":"Start the next pass when ready."}</div>}
         {message&&<p role="status" className="rounded-xl bg-white p-3 text-xs text-slate-700">{message}</p>}
