@@ -21,11 +21,11 @@ test("same-key flight shared; stale remote response doesn't erase exact local gr
  const load=()=>{calls++;return gate.promise};
  const a=c.read(scope(),load,()=>true),b=c.read(scope(),load,()=>true);
  assert.equal(a,b);assert.equal(calls,1);
- c.observeQueued("a",[queued(2)]);assert.deepEqual(c.peek(scope()),{results:[false],exact:false});
- gate.resolve([remote(1)]);assert.deepEqual(await a,{results:[true,false],exact:true});
+ c.observeQueued("a",[queued(2)]);assert.deepEqual(c.peek(scope()),{results:[false],fresh:false,pending:true,freshUntil:null});
+ gate.resolve([remote(1)]);assert.deepEqual(await a,{results:[true,false],fresh:false,pending:true,freshUntil:null});
  // An acknowledged event now appears on the server, dedup by actual UUID.
  const result=await c.read(scope(),async()=>[remote(2,false,"2026-12-30T01:01:00.000Z"),remote(1)],()=>true,true);
- assert.deepEqual(result.results,[true,false]);
+ assert.deepEqual(result.results,[true,false]);assert.equal(result.fresh,true);assert.equal(result.pending,false);
  c.observeQueued("a",[queued(3)]);
  const conflicting=await c.read(scope(),async()=>[remote(3,true,"2026-12-30T01:01:00.000Z")],()=>true,true);
  assert.deepEqual(conflicting.results,[true,false,false]);
@@ -35,7 +35,7 @@ test("direction/account isolation, A→B→A rejects original flight, old cache 
  const gate=deferred(),old=c.read(scope(),()=>gate.promise,()=>true);
  c.activate("b");assert.equal(c.peek(scope()),null);assert.equal(c.peek(scope("card1","b","en_to_jp")),null);
  c.activate("a");gate.resolve([remote(1)]);assert.equal(await old,null);
- assert.deepEqual(c.peek(scope(),[true,false]),{results:[true,false],exact:false});
+ assert.deepEqual(c.peek(scope(),[true,false]),{results:[true,false],fresh:false,pending:false,freshUntil:null});
  c.observeQueued("a",[queued(2)]);assert.deepEqual(c.peek(scope()).results,[false]);
  assert.equal(c.peek(scope("card1","a","en_to_jp")),null);
 });
@@ -78,4 +78,37 @@ test("actual source SELECT and overlay entry wiring; exact accounts; all writes 
  assert.ok(s.indexOf("recentReviewCache.current.observeQueued(user.id,readReviewQueue(user.id).filter",s.indexOf("const reviewSaved = enqueueReview"))<s.indexOf("void flushReviewQueue(user.id).then",s.indexOf("const reviewSaved = enqueueReview")));
  assert.match(s,/supabase\.rpc\("increment_daily_review"/);assert.match(s,/supabase\.rpc\("record_daily_struggle"/);assert.match(s,/beginGradeWrite\(scoreScope/);
  assert.match(s,/onClick=\{\(\)=>setRecentReviewVersion\(v=>v\+1\)\}/);
+});
+
+test("restored/pending/expired/suspended/failed refresh all known, exact server verification restores Last",async()=>{
+ const disk=memory();let now=1000;const c=createStudyHistoryCache(()=>disk,()=>now);c.activate("a");
+ const row=[remote(1)];
+ const first=await c.read(scope(),async()=>row,()=>true);
+ assert.equal(first.fresh,true);assert.equal(first.freshUntil,61000);
+ const reloaded=createStudyHistoryCache(()=>disk,()=>now);reloaded.activate("a");
+ assert.deepEqual(reloaded.peek(scope()),{results:[true],fresh:false,pending:false,freshUntil:null});
+ assert.equal((await reloaded.read(scope(),async()=>row,()=>true)).fresh,true);
+ reloaded.observeQueued("a",[queued(2)]);
+ assert.deepEqual(reloaded.peek(scope()),{results:[true,false],fresh:false,pending:true,freshUntil:null});
+ assert.equal((await reloaded.read(scope(),async()=>[remote(2,false,"2026-12-30T01:01:00.000Z"),remote(1)],()=>true,true)).fresh,true);
+ const denied=await reloaded.read(scope(),async()=>{throw Error("unavailable")},()=>true,true);
+ assert.deepEqual(denied,{results:[true,false],fresh:false,pending:false,freshUntil:null});
+ assert.equal((await reloaded.read(scope(),async()=>row,()=>true)).fresh,true);
+ now+=60001;assert.equal(reloaded.peek(scope()).fresh,false);
+ await reloaded.read(scope(),async()=>row,()=>true);reloaded.suspend();assert.equal(reloaded.peek(scope()).fresh,false);
+});
+test("cold failure retains null without false zeros and explicit manual retry may load",async()=>{
+ const c=createStudyHistoryCache();c.activate("a");
+ assert.equal(await c.read(scope(),async()=>{throw Error("cold failure")},()=>true),null);
+ assert.equal((await c.read(scope(),async()=>[remote(1)],()=>true,true)).fresh,true);
+});
+test("source renders explicit cold Retry under current scope, label expiry is UI-only",()=>{
+ const s=readFileSync(new URL("../src/components/StudyView.tsx",import.meta.url),"utf8");
+ assert.match(s,/historyScopeRef.current\?\.account === user\?\.id/);
+ assert.match(s,/Retry history<\/button>/);
+ assert.match(s,/recentCardReviews\.fresh\?"Last 10 confirmed reviews":"Known recent reviews"/);
+ assert.match(s,/cache\.suspend\(\);publish\(cache\.peek\(scope\)\)/);
+ const timer=s.slice(s.indexOf("// One UI-only expiry alarm"),s.indexOf("const [streak,"));
+ assert.match(timer,/window\.setTimeout/);assert.doesNotMatch(timer,/\.read\(|refresh\(/);
+ assert.match(timer,/historyScopeCurrent\(scope\)/);
 });

@@ -5,7 +5,7 @@ export const STUDY_HISTORY_MAX_KEYS = 120;
 export type HistoryDirection = "jp_to_en" | "en_to_jp";
 export type HistoryScope = { account: string; cardId: string; direction: HistoryDirection };
 type Event = { key: string; timestamp: string; passed: boolean; serverId?: string };
-type Display = { results: boolean[]; exact: boolean };
+type Display = { results: boolean[]; fresh: boolean; pending: boolean; freshUntil: number | null };
 type Entry = { scope: HistoryScope; remote?: Event[]; locals: Event[]; legacy?: boolean[]; checkedAt: number | null; flight?: Promise<Display | null>; controller?: AbortController; revision: number };
 const keyFor = (s: HistoryScope) => JSON.stringify([s.account, s.cardId, s.direction]);
 const uuid = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
@@ -30,10 +30,15 @@ function merge(e: Entry): Event[] {
   for (const v of e.remote ?? []) byId.set(v.key, v); // authoritative persisted identity wins
   return newest([...byId.values()]);
 }
-function display(e: Entry): Display | null {
-  const events = merge(e);
-  if (e.remote !== undefined || events.length) return { results: events.map(v => v.passed), exact: e.remote !== undefined };
-  return e.legacy ? { results: e.legacy, exact: false } : null;
+function display(e: Entry, at: number): Display | null {
+  const events = merge(e), pending = e.locals.length > 0;
+  // Exact identities alone are not verified freshness. A persisted/stale
+  // view, failed refresh, or unresolved local overlay is only known history.
+  const fresh = e.remote !== undefined && !pending && e.checkedAt !== null &&
+    at >= e.checkedAt && at-e.checkedAt < STUDY_HISTORY_TTL_MS;
+  const status = { fresh, pending, freshUntil: fresh ? e.checkedAt! + STUDY_HISTORY_TTL_MS : null };
+  if (e.remote !== undefined || events.length) return { results: events.map(v => v.passed), ...status };
+  return e.legacy ? { results: e.legacy, ...status } : null;
 }
 function parseRemote(rows: unknown): Event[] {
   if (!Array.isArray(rows) || rows.length > 10) throw Error("Recent review history unavailable");
@@ -51,8 +56,8 @@ function parseStored(v: unknown): Event | null {
   if (!v || typeof v !== "object") return null;
   const e = v as Event;
   if (!stamp(e.timestamp) || typeof e.passed !== "boolean" || typeof e.key !== "string") return null;
-  if (e.key.startsWith("event:") && uuid(e.key.slice(6)) && (e.serverId === undefined || serverId(e.serverId))) return e;
-  if (e.key.startsWith("row:") && serverId(e.serverId) === e.key.slice(4)) return e;
+  if (e.key.startsWith("event:") && uuid(e.key.slice(6)) && (e.serverId === undefined || serverId(e.serverId))) return { ...e, serverId: e.serverId === undefined ? undefined : serverId(e.serverId)! };
+  if (e.key.startsWith("row:") && serverId(e.serverId) === e.key.slice(4)) return { ...e, serverId: serverId(e.serverId)! };
   return null;
 }
 type Store = Pick<Storage, "getItem" | "setItem">;
@@ -123,13 +128,13 @@ export function createStudyHistoryCache(getStorage: () => Store | undefined = ()
     }
     if (changed) persist();
   }
-  function peek(scope: HistoryScope, legacy?: boolean[]) { const e = get(scope, legacy); return e ? display(e) : null; }
+  function peek(scope: HistoryScope, legacy?: boolean[]) { const e = get(scope, legacy); return e ? display(e, now()) : null; }
   function read(scope: HistoryScope, load: (signal: AbortSignal) => Promise<unknown>, allowed: () => boolean, force = false): Promise<Display | null> {
     const e = get(scope); if (!e) return Promise.resolve(null);
-    if (!allowed()) return Promise.resolve(display(e));
+    if (!allowed()) { e.checkedAt = null; return Promise.resolve(display(e, now())); }
     if (e.flight) return e.flight;
     const at = now();
-    if (!force && e.checkedAt !== null && at >= e.checkedAt && at-e.checkedAt < STUDY_HISTORY_TTL_MS) return Promise.resolve(display(e));
+    if (!force && e.checkedAt !== null && at >= e.checkedAt && at-e.checkedAt < STUDY_HISTORY_TTL_MS) return Promise.resolve(display(e, now()));
     const token = generation, key = keyFor(scope), revision = e.revision, controller = new AbortController();
     e.controller = controller;
     const current = () => generation === token && account === scope.account && entries.get(key) === e && e.controller === controller && !controller.signal.aborted && allowed();
@@ -150,8 +155,8 @@ export function createStudyHistoryCache(getStorage: () => Store | undefined = ()
         e.locals = e.locals.filter(v => !remoteById.has(v.key));
         e.remote = remote;
         e.checkedAt = changedDuringRead ? at : now();
-        persist(); return display(e);
-      } catch { return current() ? display(e) : null; }
+        persist(); return display(e, now());
+      } catch { if (!current()) return null; e.checkedAt = null; return display(e, now()); }
     })();
     e.flight = task;
     const clear = () => { if (e.flight === task) { e.flight = undefined; e.controller = undefined; } };

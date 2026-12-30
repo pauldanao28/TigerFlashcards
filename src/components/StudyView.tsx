@@ -353,7 +353,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
   const [language, setLanguage] = useState<"en" | "jp">("jp");
   // Last-ten dots are a secondary, exact-ID read; no change to grade writes.
-  type RecentReview = { account: string; cardId: string; direction: string; results: boolean[]; exact: boolean };
+  type RecentReview = HistoryScope & { results: boolean[]; fresh: boolean; pending: boolean; freshUntil: number | null };
   const recentReviewCache = useRef(createStudyHistoryCache(() => typeof window === "undefined" ? undefined : window.sessionStorage));
   const [recentCardReviews, setRecentCardReviews] = useState<RecentReview | null>(null);
   const [recentReviewVersion, setRecentReviewVersion] = useState(0);
@@ -397,7 +397,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       }catch{}
       cache.observeQueued(scope.account,readReviewQueue(scope.account).filter(v=>v?.cardId===scope.cardId&&v?.direction===scope.direction));
       publish(cache.peek(scope,legacy));
-      if(!historyReadAllowed(scope.account))return;
+      if(!historyReadAllowed(scope.account)){cache.suspend();publish(cache.peek(scope,legacy));return;}
       const view=await cache.read(scope,signal=>withStudyReadTimeout(signal,10000,inner=>settleBeforeAbort((async()=>{
         const {data:session,error:sessionError}=await supabase.auth.getSession();
         if(sessionError||inner.aborted||!historyReadAllowed(scope.account))throw Error("Recent review session changed");
@@ -413,8 +413,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       if(view)publish(view);
     };
     const ambient=()=>{if(!historyReadAllowed(scope.account))return;const t=Date.now();if(t-lastAmbient<1000)return;lastAmbient=t;void refresh(true);};
-    const visibility=()=>{if(document.visibilityState!=="visible"){cache.suspend();return;}ambient();};
-    const offline=()=>cache.suspend();
+    const visibility=()=>{if(document.visibilityState!=="visible"){cache.suspend();publish(cache.peek(scope));return;}ambient();};
+    const offline=()=>{cache.suspend();publish(cache.peek(scope));};
     const storage=(event:StorageEvent)=>{
       if(event.key==="flashkado_review_event_queue_"+scope.account&&current()){
         // Capture a same-owner immutable queue change; a stale empty response
@@ -431,6 +431,18 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       window.removeEventListener("storage",storage);document.removeEventListener("visibilitychange",visibility);};
   },[user?.id,currentCard?.id,currentReviewDirection,recentReviewVersion,active,renderedDeckOwner]);
   useEffect(()=>{if(!active)recentReviewCache.current.suspend();},[active]);
+  // One UI-only expiry alarm, never a history fetch/poll. Downgrade the
+  // presentation if the learner stays on a card beyond the freshness window.
+  useEffect(()=>{
+    if(!recentCardReviews?.freshUntil)return;
+    const scope:HistoryScope={account:recentCardReviews.account,cardId:recentCardReviews.cardId,direction:recentCardReviews.direction};
+    const timer=window.setTimeout(()=>{
+      if(!historyScopeCurrent(scope))return;
+      const view=recentReviewCache.current.peek(scope);
+      setRecentCardReviews(view?{...scope,...view}:null);
+    },Math.max(0,recentCardReviews.freshUntil-Date.now())+1);
+    return()=>window.clearTimeout(timer);
+  },[recentCardReviews?.account,recentCardReviews?.cardId,recentCardReviews?.direction,recentCardReviews?.freshUntil]);
 
   const [streak, setStreak] = useState(0);
   const [sessionStreak, setSessionStreak] = useState(0);
@@ -3359,17 +3371,22 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                   <span className="whitespace-nowrap">
                     {currentCard.scores?.[language === "jp" ? "jp_to_en" : "en_to_jp"]?.percent || 0}% {t.accuracy}
                   </span>
-                  {recentCardReviews?.account === user?.id && recentCardReviews.cardId === currentCard.id &&
-                    recentCardReviews.direction === (language === "jp" ? "jp_to_en" : "en_to_jp") && (
+                  {historyScopeRef.current?.account === user?.id && historyScopeRef.current?.cardId === currentCard.id &&
+                    historyScopeRef.current?.direction === currentReviewDirection && (
+                    recentCardReviews?.account === user?.id && recentCardReviews.cardId === currentCard.id &&
+                    recentCardReviews.direction === currentReviewDirection ? (
                     <button type="button" className="inline-flex items-center gap-1" onClick={()=>setRecentReviewVersion(v=>v+1)}
-                      aria-label={`Refresh last reviews. ${recentCardReviews.exact?"Last":"Known"} ${recentCardReviews.results.length} reviews, oldest to newest: ${recentCardReviews.results.map(p => p ? "correct" : "incorrect").join(", ") || "none"}`}
-                      title="Last 10 reviews · green correct, red incorrect · tap to refresh">
+                      aria-label={`Refresh recent reviews. ${recentCardReviews.fresh?"Last confirmed":"Known"} ${recentCardReviews.results.length} reviews, oldest to newest: ${recentCardReviews.results.map(p => p ? "correct" : "incorrect").join(", ") || "none"}${recentCardReviews.pending?". Local reviews awaiting server verification.":""}`}
+                      title={`${recentCardReviews.fresh?"Last 10 confirmed reviews":"Known recent reviews"}${recentCardReviews.pending?" · awaiting server verification":""} · green correct, red incorrect · tap to refresh`}>
                       {Array.from({ length: 10 }, (_, i) => {
                         const result = recentCardReviews.results[i];
                         return <span key={i} aria-hidden="true"
                           className={`h-1.5 w-1.5 sm:h-2 sm:w-2 shrink-0 rounded-full ${result === undefined ? "bg-slate-200" : result ? "bg-emerald-500" : "bg-rose-500"}`} />;
                       })}
+                      {!recentCardReviews.fresh && <span className="text-[9px] text-slate-500">{recentCardReviews.pending?"Pending":"Known"}</span>}
                     </button>
+                    ) : <button type="button" className="text-[10px] font-bold text-indigo-600" onClick={()=>setRecentReviewVersion(v=>v+1)}
+                      aria-label="Refresh recent review history" title="Recent review history not yet available; tap to retry">Retry history</button>
                   )}
                   {!!currentCard.reflex_attempts && (
                     <span className="font-black text-amber-500 whitespace-nowrap">
