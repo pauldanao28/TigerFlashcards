@@ -8,7 +8,9 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useAuth } from "@/context/AuthContext";
 import Link from "next/link";
 import { User } from "@supabase/supabase-js";
-import { supabase } from "@/lib/supabase";
+import { supabase, createScopedReadClient } from "@/lib/supabase";
+import { scopedReadToken, settleBeforeAbort } from "@/lib/cardsCriticalRead";
+import { createStudyHistoryCache, type HistoryScope } from "@/lib/studyHistoryCache";
 import { notifyFriendsGoalMet } from "@/lib/push";
 import { STREAK_MILESTONES } from "@/lib/notificationText";
 import AchievementCelebration from "@/components/AchievementCelebration";
@@ -350,50 +352,97 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
 
 
   const [language, setLanguage] = useState<"en" | "jp">("jp");
-  // Review history is account-wide (Supabase), not local to this device.
-  // Each direction has its own last ten actual review outcomes.
-  type RecentReview = { cardId: string; direction: string; results: boolean[] };
-  const recentReviewCache = useRef<Map<string, boolean[]>>(new Map());
+  // Last-ten dots are a secondary, exact-ID read; no change to grade writes.
+  type RecentReview = HistoryScope & { results: boolean[]; fresh: boolean; pending: boolean; freshUntil: number | null };
+  const recentReviewCache = useRef(createStudyHistoryCache(() => typeof window === "undefined" ? undefined : window.sessionStorage));
   const [recentCardReviews, setRecentCardReviews] = useState<RecentReview | null>(null);
   const [recentReviewVersion, setRecentReviewVersion] = useState(0);
+  const reviewForceSeen = useRef(0);
   const currentReviewDirection = language === "jp" ? "jp_to_en" : "en_to_jp";
-
-  // Read the last known results synchronously, so dots appear with the card.
-  // Supabase remains authoritative: cached results are refreshed in the background.
-  useEffect(() => {
-    if (!user?.id || !currentCard?.id) { setRecentCardReviews(null); return; }
-    const cardId = currentCard.id;
-    const direction = currentReviewDirection;
-    const key = `${user.id}:${cardId}:${direction}`;
-    let cachedResults = recentReviewCache.current.get(key);
-    if (!cachedResults && typeof window !== "undefined") {
-      try {
-        const stored = sessionStorage.getItem("study_last10_" + key);
-        if (stored) {
-          const parsed: unknown = JSON.parse(stored);
-          if (Array.isArray(parsed) && parsed.length <= 10 && parsed.every(v => typeof v === "boolean")) {
-            cachedResults = parsed as boolean[];
-            recentReviewCache.current.set(key, cachedResults);
-          }
-        }
-      } catch { /* Storage is optional; server history still works. */ }
-    }
-    setRecentCardReviews(cachedResults ? { cardId, direction, results: cachedResults } : null);
-    let cancelled = false;
-    void (async () => {
-      const { data, error } = await supabase.from("study_review_events")
-        .select("passed").eq("user_id", user.id).eq("card_id", cardId)
-        .eq("direction", direction).order("reviewed_at", { ascending: false })
-        .order("id", { ascending: false }).limit(10);
-      if (cancelled) return;
-      if (error) { console.warn("Recent review history unavailable:", error.message); return; }
-      const results = (data ?? []).map(item => item.passed === true).reverse();
-      recentReviewCache.current.set(key, results);
-      try { sessionStorage.setItem("study_last10_" + key, JSON.stringify(results)); } catch { /* ignore */ }
-      setRecentCardReviews({ cardId, direction, results });
-    })();
-    return () => { cancelled = true; };
-  }, [user?.id, currentCard?.id, currentReviewDirection, recentReviewVersion]);
+  const historyScopeRef = useRef<HistoryScope|null>(null);
+  historyScopeRef.current = user?.id && currentCard?.id && deckOwnerRef.current === user.id
+    ? { account:user.id,cardId:currentCard.id,direction:currentReviewDirection } : null;
+  const historyScopeCurrent=(scope:HistoryScope)=>studyAccountRef.current===scope.account&&
+    historyScopeRef.current?.account===scope.account&&historyScopeRef.current?.cardId===scope.cardId&&historyScopeRef.current?.direction===scope.direction;
+  const historyReadAllowed=(account:string)=>studyAccountRef.current===account&&activeRef.current&&
+    navigator.onLine&&document.visibilityState==="visible";
+  useEffect(()=>{
+    const account=user?.id??null,cache=recentReviewCache.current;
+    cache.activate(account);setRecentCardReviews(null);
+    if(!account)return;
+    // Even a fast A→B→A auth transition invalidates the old read generation.
+    let revoked=false;
+    const {data:{subscription}}=supabase.auth.onAuthStateChange((event,session)=>{
+      if(event==="SIGNED_OUT"||event==="PASSWORD_RECOVERY"||session?.user.id!==account){
+        revoked=true;cache.reset(null);setRecentCardReviews(null);return;
+      }
+      if(revoked&&event==="SIGNED_IN"){revoked=false;cache.activate(account);setRecentReviewVersion(v=>v+1);}
+    });
+    return()=>{subscription.unsubscribe();cache.suspend();};
+  },[user?.id]);
+  useEffect(()=>{
+    const scope=historyScopeRef.current,cache=recentReviewCache.current;
+    if(!scope||!active){setRecentCardReviews(null);return;}
+    let cancelled=false,lastAmbient=0;
+    const current=()=>!cancelled&&historyScopeCurrent(scope);
+    const publish=(view:ReturnType<typeof cache.peek>)=>{if(current())setRecentCardReviews(view?{...scope,...view}:null);};
+    const refresh=async(force=false)=>{
+      if(!current())return;
+      // Old boolean-only values are display-only; never merge them with IDs.
+      let legacy:boolean[]|undefined;
+      try{
+        const raw=sessionStorage.getItem("study_last10_"+scope.account+":"+scope.cardId+":"+scope.direction);
+        const parsed:unknown=raw?JSON.parse(raw):null;
+        if(Array.isArray(parsed)&&parsed.length<=10&&parsed.every(v=>typeof v==="boolean"))legacy=parsed;
+      }catch{}
+      cache.observeQueued(scope.account,readReviewQueue(scope.account).filter(v=>v?.cardId===scope.cardId&&v?.direction===scope.direction));
+      publish(cache.peek(scope,legacy));
+      if(!historyReadAllowed(scope.account)){cache.suspend();publish(cache.peek(scope,legacy));return;}
+      const view=await cache.read(scope,signal=>withStudyReadTimeout(signal,10000,inner=>settleBeforeAbort((async()=>{
+        const {data:session,error:sessionError}=await supabase.auth.getSession();
+        if(sessionError||inner.aborted||!historyReadAllowed(scope.account))throw Error("Recent review session changed");
+        const token=scopedReadToken(session.session,scope.account);
+        const client=createScopedReadClient(async()=>{if(inner.aborted||!historyReadAllowed(scope.account))throw Error("Recent review session changed");return token;});
+        // Original account and exact card/direction, never an anonymous read.
+        const {data,error}=await client.from("study_review_events")
+          .select("id,client_event_id,reviewed_at,passed").eq("user_id",scope.account).eq("card_id",scope.cardId)
+          .eq("direction",scope.direction).order("reviewed_at",{ascending:false}).order("id",{ascending:false}).limit(10).abortSignal(inner);
+        if(error||!data)throw Error("Recent review history unavailable");
+        return data;
+      })(),inner)),()=>historyReadAllowed(scope.account),force);
+      if(view)publish(view);
+    };
+    const ambient=()=>{if(!historyReadAllowed(scope.account))return;const t=Date.now();if(t-lastAmbient<1000)return;lastAmbient=t;void refresh(true);};
+    const visibility=()=>{if(document.visibilityState!=="visible"){cache.suspend();publish(cache.peek(scope));return;}ambient();};
+    const offline=()=>{cache.suspend();publish(cache.peek(scope));};
+    const storage=(event:StorageEvent)=>{
+      if(event.key==="flashkado_review_event_queue_"+scope.account&&current()){
+        // Capture a same-owner immutable queue change; a stale empty response
+        // cannot erase our exact overlay, and this does not force a SELECT.
+        try{const q:unknown=event.newValue?JSON.parse(event.newValue):[];if(Array.isArray(q))cache.observeQueued(scope.account,q);}catch{}
+        publish(cache.peek(scope));
+      }
+    };
+    const manual=reviewForceSeen.current!==recentReviewVersion;reviewForceSeen.current=recentReviewVersion;
+    void refresh(manual);
+    window.addEventListener("focus",ambient);window.addEventListener("online",ambient);window.addEventListener("offline",offline);
+    window.addEventListener("storage",storage);document.addEventListener("visibilitychange",visibility);
+    return()=>{cancelled=true;window.removeEventListener("focus",ambient);window.removeEventListener("online",ambient);window.removeEventListener("offline",offline);
+      window.removeEventListener("storage",storage);document.removeEventListener("visibilitychange",visibility);};
+  },[user?.id,currentCard?.id,currentReviewDirection,recentReviewVersion,active,renderedDeckOwner]);
+  useEffect(()=>{if(!active)recentReviewCache.current.suspend();},[active]);
+  // One UI-only expiry alarm, never a history fetch/poll. Downgrade the
+  // presentation if the learner stays on a card beyond the freshness window.
+  useEffect(()=>{
+    if(!recentCardReviews?.freshUntil)return;
+    const scope:HistoryScope={account:recentCardReviews.account,cardId:recentCardReviews.cardId,direction:recentCardReviews.direction};
+    const timer=window.setTimeout(()=>{
+      if(!historyScopeCurrent(scope))return;
+      const view=recentReviewCache.current.peek(scope);
+      setRecentCardReviews(view?{...scope,...view}:null);
+    },Math.max(0,recentCardReviews.freshUntil-Date.now())+1);
+    return()=>window.clearTimeout(timer);
+  },[recentCardReviews?.account,recentCardReviews?.cardId,recentCardReviews?.direction,recentCardReviews?.freshUntil]);
 
   const [streak, setStreak] = useState(0);
   const [sessionStreak, setSessionStreak] = useState(0);
@@ -1078,6 +1127,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     setPendingSyncCount(readScoreQueue(user.id).length + readReviewQueue(user.id).length);
 
     const runFlush = async () => {
+      recentReviewCache.current.observeQueued(user.id,readReviewQueue(user.id));
       const [scores, reviews] = await Promise.all([
         flushScoreQueue(user.id,()=>scoreMountedRef.current&&studyAccountRef.current===user.id),
         flushReviewQueue(user.id),
@@ -1534,20 +1584,16 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         reviewStorageWarningShownRef.current = true;
         showAlert("Review history could not be saved to device storage. Free some browser storage and keep this tab open; streak syncing may be incomplete.", { title: "Study sync warning" });
       }
+      // Read the exact durable event IDs before the unchanged flush can ACK
+      // and remove them. Do not invent an ID if local persistence failed.
+      const reviewScope:HistoryScope={account:user.id,cardId:currentCard.id,direction:mode};
+      recentReviewCache.current.observeQueued(user.id,readReviewQueue(user.id).filter(v=>v?.cardId===currentCard.id&&v?.direction===mode));
+      const recent=recentReviewCache.current.peek(reviewScope);
+      if(recent&&historyScopeCurrent(reviewScope))setRecentCardReviews({...reviewScope,...recent});
       void flushReviewQueue(user.id).then(({ remaining,flushed }) => {
         if(flushed>0)markRetentionDirty(user.id);
         if(studyAccountRef.current===user.id){setPendingSyncCount(readScoreQueue(user.id).length + remaining);refreshGoalLocal(user.id);}
       }).catch(error => console.warn("Review retry queued:", error));
-
-      // Update the local history immediately; the queue is the durable backing
-      // while the server is temporarily unavailable.
-      const reviewKey = `${user.id}:${currentCard.id}:${mode}`;
-      const prior = recentReviewCache.current.get(reviewKey) ?? [];
-      const updated = [...prior, isPass].slice(-10);
-      recentReviewCache.current.set(reviewKey, updated);
-      try { sessionStorage.setItem("study_last10_" + reviewKey, JSON.stringify(updated)); } catch {}
-      setRecentCardReviews(prev => prev?.cardId === currentCard.id && prev.direction === mode
-        ? { cardId: currentCard.id, direction: mode, results: updated } : prev);
 
       // Session stats
       setSessionCards((prev) => prev + 1);
@@ -3325,17 +3371,22 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                   <span className="whitespace-nowrap">
                     {currentCard.scores?.[language === "jp" ? "jp_to_en" : "en_to_jp"]?.percent || 0}% {t.accuracy}
                   </span>
-                  {recentCardReviews?.cardId === currentCard.id &&
-                    recentCardReviews.direction === (language === "jp" ? "jp_to_en" : "en_to_jp") && (
-                    <div className="inline-flex items-center gap-1" role="img"
-                      aria-label={`Last ${recentCardReviews.results.length} reviews, oldest to newest: ${recentCardReviews.results.map(p => p ? "correct" : "incorrect").join(", ") || "none"}`}
-                      title="Last 10 reviews · green correct, red incorrect · oldest to newest">
+                  {historyScopeRef.current?.account === user?.id && historyScopeRef.current?.cardId === currentCard.id &&
+                    historyScopeRef.current?.direction === currentReviewDirection && (
+                    recentCardReviews?.account === user?.id && recentCardReviews.cardId === currentCard.id &&
+                    recentCardReviews.direction === currentReviewDirection ? (
+                    <button type="button" className="inline-flex items-center gap-1" onClick={()=>setRecentReviewVersion(v=>v+1)}
+                      aria-label={`Refresh recent reviews. ${recentCardReviews.fresh?"Last confirmed":"Known"} ${recentCardReviews.results.length} reviews, oldest to newest: ${recentCardReviews.results.map(p => p ? "correct" : "incorrect").join(", ") || "none"}${recentCardReviews.pending?". Local reviews awaiting server verification.":""}`}
+                      title={`${recentCardReviews.fresh?"Last 10 confirmed reviews":"Known recent reviews"}${recentCardReviews.pending?" · awaiting server verification":""} · green correct, red incorrect · tap to refresh`}>
                       {Array.from({ length: 10 }, (_, i) => {
                         const result = recentCardReviews.results[i];
                         return <span key={i} aria-hidden="true"
                           className={`h-1.5 w-1.5 sm:h-2 sm:w-2 shrink-0 rounded-full ${result === undefined ? "bg-slate-200" : result ? "bg-emerald-500" : "bg-rose-500"}`} />;
                       })}
-                    </div>
+                      {!recentCardReviews.fresh && <span className="text-[9px] text-slate-500">{recentCardReviews.pending?"Pending":"Known"}</span>}
+                    </button>
+                    ) : <button type="button" className="text-[10px] font-bold text-indigo-600" onClick={()=>setRecentReviewVersion(v=>v+1)}
+                      aria-label="Refresh recent review history" title="Recent review history not yet available; tap to retry">Retry history</button>
                   )}
                   {!!currentCard.reflex_attempts && (
                     <span className="font-black text-amber-500 whitespace-nowrap">
