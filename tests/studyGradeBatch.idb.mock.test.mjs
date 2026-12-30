@@ -1,0 +1,35 @@
+// Synthetic IndexedDB runtime test. Dev-only fake-indexeddb 6.2.5; no production dependency or network.
+import test from "node:test";import assert from "node:assert/strict";
+import {indexedDB} from "fake-indexeddb";
+import {readFileSync} from "node:fs";import {stripTypeScriptTypes} from "node:module";
+const source=path=>readFileSync(new URL("../src/lib/"+path+".ts",import.meta.url),"utf8");
+const moduleUrl=code=>"data:text/javascript;base64,"+Buffer.from(code).toString("base64");
+const model=moduleUrl(stripTypeScriptTypes(source("studyGradeBatchModel")));
+const load=name=>import(moduleUrl(stripTypeScriptTypes(source(name)).replace('"./studyGradeBatchModel"',JSON.stringify(model))));
+const {blankGradeScore,overlayGradeScore}=await import(model);
+const {createGradeOutboxStore}=await load("studyGradeBatchOutbox");
+const {createGradeDraftCoordinator}=await load("studyGradeBatchCoordinator");
+const {applyReferenceBatch,blankReferenceServer,referenceScore}=await load("studyGradeBatchReference");
+const uuid=n=>"00000000-0000-4000-8000-"+String(n).padStart(12,"0");
+const account=uuid(1),other=uuid(2),deckId=uuid(3),cardId=uuid(4),membershipEpoch=uuid(5),scoreEpoch=uuid(6),baseTime=Date.parse("2026-12-29T03:00:00Z");
+const baseline=blankGradeScore(account,cardId,scoreEpoch);
+let ids=100;const id=()=>uuid(++ids);
+const intent=n=>({deckId,cardId,membershipEpoch,scoreEpoch,reviewedAt:new Date(baseTime+n*1000).toISOString(),action:{kind:"grade",direction:n%2?"en_to_jp":"jp_to_en",passed:true,reflexMs:10}});
+test("actual two-tab IndexedDB transactions, restart, account isolation, lost response and exactly-once replay",async()=>{
+ const name="study-grade-draft-test-"+id(),a=createGradeOutboxStore(indexedDB,id,name),b=createGradeOutboxStore(indexedDB,id,name);
+ await Promise.all(Array.from({length:20},(_,n)=>(n%2?a:b).append(account,intent(n),baseline)));
+ const saved=await a.read(account);assert.equal(saved.pending.length,20);assert.deepEqual(saved.pending.map(e=>e.seq).sort((a,b)=>a-b),Array.from({length:20},(_,n)=>n+1));assert.equal(new Set(saved.pending.map(e=>e.deviceId)).size,1);assert.equal((await b.read(other)).pending.length,0);
+ await a.close();await b.close();
+ const reopened=createGradeOutboxStore(indexedDB,id,name),otherTab=createGradeOutboxStore(indexedDB,id,name);
+ let server=blankReferenceServer(),calls=0,online=false,current=true,fail=true;
+ let started,release;const startedGate=new Promise(resolve=>{started=resolve}),releaseGate=new Promise(resolve=>{release=resolve});
+ const send=async(events)=>{calls++;const applied=applyReferenceBatch(server,account,events,baseTime+60000,()=>true);server=applied.state;if(fail){fail=false;started();await releaseGate;throw Error("Lost response after commit");}return applied.result;};
+ const options={account,id,now:()=>baseTime+60000,online:()=>online,isCurrent:()=>current,send,onState(){},onError(){}};
+ const first=createGradeDraftCoordinator({...options,store:reopened}),second=createGradeDraftCoordinator({...options,store:otherTab});
+ assert.equal(await first.flush("manual"),false);assert.equal(calls,0);
+ online=true;const flight=first.flush("manual");await startedGate;await second.flush("manual");release();await flight;assert.equal(calls,1);assert.equal((await reopened.read(account)).pending.length,20);assert.equal(server.reviews.length,20);
+ await first.flush("manual");assert.equal(calls,2);
+ const done=await reopened.read(account);assert.equal(done.pending.length,0);assert.equal(done.conflicts.length,0);assert.equal(server.reviews.length,20);assert.equal(referenceScore(server,account,cardId).scores.jp_to_en.pass,10);assert.equal(overlayGradeScore(baseline,done).scores.en_to_jp.pass,10);
+ await assert.rejects(reopened.append(account,intent(21),{...baseline,account:other}));assert.equal((await reopened.read(account)).nextSeq,21);
+ current=false;await first.flush("manual");assert.equal(calls,2);first.close();second.close();await reopened.close();await otherTab.close();
+});
