@@ -41,14 +41,19 @@ SELECT flash_fixture.assert_true((SELECT n_tup_upd=7 FROM pg_stat_xact_user_tabl
 COMMIT;
 
 BEGIN;
+-- PG17 xact stats may retain prior transaction counters in this backend;
+-- compare against the immediately pre-replay values, not an assumed zero.
+SELECT coalesce(sum(n_tup_upd) FILTER (WHERE schemaname='public' AND relname='user_scores'),0)::bigint AS scores,
+ coalesce(sum(n_tup_upd) FILTER (WHERE schemaname='flash_study_batch_private' AND relname='score_epoch'),0)::bigint AS epochs
+ FROM pg_stat_xact_user_tables \gset before_
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.sub',flash_fixture.id(1)::text,true) IS NOT NULL;
 SELECT public.apply_study_grade_batch(:'mixed_value'::jsonb) AS value \gset replay_
 RESET ROLE;
 SELECT flash_fixture.assert_true((SELECT count(*)=9 FROM jsonb_array_elements(:'replay_value'::jsonb->'receipts') x WHERE x->>'outcome'='duplicate'),'lost response replay all durable receipts duplicate');
 SELECT flash_fixture.assert_true(:'first_value'::jsonb->'scores'=:'replay_value'::jsonb->'scores','lost response replay final score envelope identical');
-SELECT flash_fixture.assert_true((SELECT n_tup_upd=0 FROM pg_stat_xact_user_tables WHERE schemaname='public' AND relname='user_scores'),'retry zero score writes');
-SELECT flash_fixture.assert_true((SELECT n_tup_upd=0 FROM pg_stat_xact_user_tables WHERE schemaname='flash_study_batch_private' AND relname='score_epoch'),'retry zero epoch writes');
+SELECT flash_fixture.assert_true((SELECT coalesce(sum(n_tup_upd),0)=:'before_scores'::bigint FROM pg_stat_xact_user_tables WHERE schemaname='public' AND relname='user_scores'),'retry zero score writes');
+SELECT flash_fixture.assert_true((SELECT coalesce(sum(n_tup_upd),0)=:'before_epochs'::bigint FROM pg_stat_xact_user_tables WHERE schemaname='flash_study_batch_private' AND relname='score_epoch'),'retry zero epoch writes');
 COMMIT;
 
 -- Per-event arithmetic/revision/seed overflow checked even without intermediate
