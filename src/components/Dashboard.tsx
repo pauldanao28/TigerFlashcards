@@ -539,7 +539,7 @@ export default function Dashboard() {
       if(dashboardAccountRef.current!==user.id)return;
       if (pendingReviews.remaining > 0) {
         setStreakSyncResult({
-          message: `${pendingReviews.remaining} review${pendingReviews.remaining === 1 ? "" : "s"} still waiting to sync. Reconnect and try again.`,
+          message: `${pendingReviews.remaining} review${pendingReviews.remaining === 1 ? "" : "s"} not saved yet. Reconnect and try again.`,
           failed: true,
         });
         return;
@@ -560,12 +560,12 @@ export default function Dashboard() {
       setStreakSyncResult({
         message: reconciled > previous
           ? `Recovered ${reconciled - previous} day${reconciled - previous === 1 ? "" : "s"}! Now ${reconciled}-day streak.`
-          : `Streak verified: ${reconciled} day${reconciled === 1 ? "" : "s"}. No missing days recovered.`,
+          : `Streak verified: ${reconciled} day${reconciled === 1 ? "" : "s"}. You're up to date.`,
         failed: false,
       });
     } catch (error) {
       console.error("Manual streak reconciliation failed:", error);
-      setStreakSyncResult({ message: "Could not sync streak. Please try again.", failed: true });
+      setStreakSyncResult({ message: "Could not check your streak. Please try again.", failed: true });
     } finally {
       setStreakSyncing(false);
     }
@@ -650,7 +650,7 @@ export default function Dashboard() {
             <button
               type="button"
               onClick={() => { setStreakSyncResult(null); setIsStreakShareOpen(true); }}
-              aria-label="Open day streak sharing and sync"
+              aria-label="Open day streak sharing and recovery"
               className="inline-flex shrink-0 items-center gap-1 bg-orange-50 border border-orange-100 px-2.5 py-1 rounded-full active:scale-95 transition-all"
             >
               <span>🔥</span>
@@ -1517,7 +1517,7 @@ export default function Dashboard() {
                 className="w-full flex items-center justify-center gap-2 rounded-xl border border-orange-200 bg-orange-50 px-4 py-3 text-xs font-black text-orange-700 disabled:opacity-50"
               >
                 <RefreshCw size={15} className={streakSyncing ? "animate-spin" : ""} />
-                {streakSyncing ? "Syncing streak…" : "Sync Streak"}
+                {streakSyncing ? "Checking streak…" : "Check Streak"}
               </button>
               <p className="text-center text-[10px] leading-relaxed text-slate-500">
                 Recovers qualifying days from saved study history.
