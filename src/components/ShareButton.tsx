@@ -104,12 +104,12 @@ export default function ShareButton({
       }
       if (!response) throw new Error("No share response");
       if (!response.ok) {
-        const detail = await response.text().catch(() => "");
+        
         throw new Error(response.status === 409
-          ? "Your achievement is still syncing. Try Share again shortly."
+          ? "Your achievement isn’t ready to share yet. Try again shortly."
           : response.status === 401
             ? "Please sign in again before sharing."
-            : `Couldn't create the image (${response.status})${detail ? `: ${detail.slice(0, 100)}` : ""}`);
+            : "Could not create the image. Please try again.");
       }
       const blob = await response.blob();
       const image = new File([blob], "flashkado.png", { type: "image/png" });

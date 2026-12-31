@@ -14,7 +14,7 @@ export const translations = {
     tries: "Tries",
     accuracy: "Accuracy",
     streak: "Current Streak",
-    syncing_deck: "Syncing Deck...",
+    syncing_deck: "Loading deck…",
     days: "Days",
     back: "Back",
     signout: "Sign Out",
@@ -213,7 +213,7 @@ export const translations = {
     tries: "試行数", 
     accuracy: "正解率",
     streak: "連続記録", // Renzoku kiroku (Continuous record)
-    syncing_deck: "デッキを同期中...", // Dekki o dōkichū...
+    syncing_deck: "デッキを読み込み中…", // Dekki o dōkichū...
     days: "日", // Hi/Nichi
     back: "戻る",
     signout: "ログアウト", // Log-out (Standard katakana)

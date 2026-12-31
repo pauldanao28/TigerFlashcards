@@ -17,7 +17,7 @@ import { reviewAction, conflictPassage } from "@/lib/readAloudSyncReview";
 const durations = Array.from({ length: 5 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} min` }));
 const repeatOptions = Array.from({ length: 10 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} time${i ? "s" : ""}` }));
 const primary = "w-full rounded-xl bg-indigo-600 px-4 py-4 text-sm font-bold text-white disabled:opacity-50";
-const labels={local:"Saved locally",syncing:"Syncing…",synced:"Synced to your account",offline:"Offline · saved locally",review:"Needs review",error:"Sync not confirmed"};
+const labels={local:"",syncing:"",synced:"",offline:"Offline",review:"Review needed",error:"Could not update practice. Try again."};
 export default function ReadingAloudDrill({ userId, onClose }: { userId: string; onClose: () => void }) {
   const sync=useReadAloudSync(userId),{view}=sync;
   const snapshot=syncSnapshot(view.state),session=snapshot.active,shelf=snapshot.shelf;
@@ -84,7 +84,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     const tombstone=state.tombstones[id]??null;
     if(tombstone&&!await showConfirm("This passage was previously removed. Save it to your shelf again?",{confirmLabel:"Save again"}))return;
     if(await mutate({kind:"save",id,epoch:p.epoch,label:topic||p.label,observedTombstone:tombstone,practice:p})){
-      setShelfMessage("Saved locally. Account sync will follow.");
+      setShelfMessage("Added to your shelf on this device.");
     }
   }
   async function resumeSaved(entry:SavedReadAloud){
@@ -175,12 +175,12 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     const active=observe(reviewed.state);
     const replacing=reviewedIntent.kind==="new"||reviewedIntent.kind==="import"&&reviewPreference==="local"||reviewedIntent.kind==="switch"||reviewedIntent.kind==="stop";
     const tombstone=reviewedIntent.kind==="save"&&!!reviewed.state.tombstones[reviewedIntent.id];
-    const prompt=discard?"Discard this pending change from account sync? A recovery copy remains on this device.":`Apply this reviewed change to the account?${replacing&&active&&!active.saved?" Your current unsaved passage will be replaced.":""}${tombstone?" This passage was previously removed; you are explicitly saving it again.":""}${reviewRemovals.length?" The selected saved passages will be removed.":""} The change applies only if your practice still matches the reviewed state.`;
+    const prompt=discard?"Discard this pending change? A recovery copy remains on this device.":`Apply this reviewed change to the account?${replacing&&active&&!active.saved?" Your current unsaved passage will be replaced.":""}${tombstone?" This passage was previously removed; you are explicitly saving it again.":""}${reviewRemovals.length?" The selected saved passages will be removed.":""} The change applies only if your practice still matches the reviewed state.`;
     if(!await showConfirm(prompt,{confirmLabel:discard?"Discard pending change":"Apply reviewed change",danger:true}))return;
     if(!normalCurrent())return;
     setResolving(true);
     try{await sync.resolve(op,replacement);if(alive.current)setShelfMessage("");}
-    catch{if(alive.current)setShelfMessage("Sync changed while reviewing. Please retry and review the updated state.");}
+    catch{if(alive.current)setShelfMessage("Practice changed while reviewing. Please try again.");}
     finally{if(alive.current)setResolving(false);}
   }
   function enterShadowing(){
@@ -211,12 +211,12 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
         <div><p className="text-xs font-black text-indigo-600">音読練習</p><h2 className="text-2xl font-black text-slate-900">Read Aloud</h2></div>
         <button ref={closeRef} type="button" onClick={()=>void close()} disabled={generating} aria-label="Close reading drill" className="rounded-xl border bg-white p-3 disabled:opacity-50"><X size={20}/></button>
       </header>
-      <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border bg-white px-3 py-2 text-xs">
+      {(!view.ready||view.status==="error"||view.status==="offline"||view.status==="review")&&<div className="mt-3 flex items-center justify-between gap-2 rounded-xl border bg-white px-3 py-2 text-xs">
         <span role="status" className={view.status==="error"||view.status==="review"?"text-amber-700":"text-slate-600"}>{!view.ready&&view.status!=="error"?"Opening saved practice…":labels[view.status]}</span>
-        {(view.status==="error"||view.status==="offline"||view.pending.length>0)&&<button type="button" onClick={sync.retry} className="font-bold text-indigo-700">Retry sync</button>}
-      </div>
-      {generatedRecovery&&<section className="mt-3 rounded-xl border border-amber-200 bg-white p-3"><p className="text-sm font-bold text-amber-700">New passage not saved yet</p><p lang="ja" className="mt-2 whitespace-pre-wrap break-words text-sm">{generatedRecovery.practice.passage.text}</p><button type="button" className="mt-2 rounded-xl bg-indigo-600 px-3 py-2 text-sm font-bold text-white" onClick={async()=>{if(await mutate({kind:"new",expected:null,...generatedRecovery},true,true))setGeneratedRecovery(null);}}>Retry local save</button></section>}
-      {view.conflict&&<p role="alert" className="mt-2 text-sm text-amber-700">{view.conflict}</p>}
+        {(view.status==="error"||view.status==="offline")&&<button type="button" onClick={sync.retry} className="font-bold text-indigo-700">Try again</button>}
+      </div>}
+      {generatedRecovery&&<section className="mt-3 rounded-xl border border-amber-200 bg-white p-3"><p className="text-sm font-bold text-amber-700">New passage not saved yet</p><p lang="ja" className="mt-2 whitespace-pre-wrap break-words text-sm">{generatedRecovery.practice.passage.text}</p><button type="button" className="mt-2 rounded-xl bg-indigo-600 px-3 py-2 text-sm font-bold text-white" onClick={async()=>{if(await mutate({kind:"new",expected:null,...generatedRecovery},true,true))setGeneratedRecovery(null);}}>Try saving again</button></section>}
+      {view.blocked&&view.conflict&&<p role="alert" className="mt-2 text-sm text-amber-700">{view.conflict}</p>}
       {view.blocked&&<section className="mt-4 space-y-3 rounded-2xl border border-amber-200 bg-amber-50 p-4" aria-label="Review pending practice change">
         <h3 className="font-black text-slate-900">Review pending change</h3>
         <p className="text-sm text-slate-700">Your account has a different or newer practice. Nothing has been silently replaced. Review the current passage below and the pending change here.</p>
