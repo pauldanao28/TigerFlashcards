@@ -5,8 +5,8 @@ import { usePathname } from "next/navigation";
 import { motion, AnimatePresence, useAnimationControls } from "framer-motion";
 import { useAuth } from "@/context/AuthContext";
 import { supabase } from "@/lib/supabase";
-import {reconcileStreakCached,peekReconciledStreak,checkBadgesCached,takeAwardedBadges,invalidateStreak,invalidateBadges} from "@/lib/activityReads";
-import { flushReviewQueue } from "@/lib/offlineReviewQueue";
+import {reconcileStreakCached,peekReconciledStreak,checkBadgesCached,takeAwardedBadges,invalidateStreak,invalidateBadges,STUDY_STREAK_CONFIRMED,STUDY_STREAK_PENDING,isStudyStreakPending,signalConfirmedStudyStreak,type ConfirmedStudyStreak} from "@/lib/activityReads";
+import { flushReviewQueue, readReviewQueue } from "@/lib/offlineReviewQueue";
 import Link from "next/link";
 import { jlptLevel, JLPT_VOCAB_INCREMENT } from "@/lib/scoring";
 import { FILTERABLE_PARTS_OF_SPEECH } from "@/lib/textNormalize";
@@ -14,7 +14,7 @@ import { SocialDock } from "@/components/SocialDock";
 import SocialToast from "@/components/SocialToast";
 import BadgeToast from "@/components/BadgeToast";
 import AchievementCelebration from "@/components/AchievementCelebration";
-import { claimCelebration, JLPT_BADGE_LEVELS, type ExtraCelebration } from "@/lib/celebrations";
+import { claimCelebration, JLPT_BADGE_LEVELS, singaporeDay, type ExtraCelebration } from "@/lib/celebrations";
 import NotificationBell from "@/components/NotificationBell";
 import ShareButton from "@/components/ShareButton";
 import { SKILL_TILE, type SkillKey } from "@/lib/skillTheme";
@@ -329,6 +329,13 @@ export default function Dashboard() {
   const [data, setData] = useState<ProfileScores | null>(
     () => readDashboardCache(user?.id ?? "")
   );
+  const confirmedStudyStreakRef = useRef<ConfirmedStudyStreak | null>(null);
+  const [streakStatus, setStreakStatus] = useState<{userId:string;day:string;status:"ready"|"error"} | null>(null);
+  const [, refreshStreakBadge] = useState(0);
+  const streakDay = singaporeDay();
+  const streakPending = !!user?.id && isStudyStreakPending(user.id,streakDay);
+  const streakReady = !streakPending && streakStatus?.userId === user?.id && streakStatus?.day === streakDay && streakStatus.status === "ready";
+  const streakUnavailable = !streakPending && streakStatus?.userId === user?.id && streakStatus?.day === streakDay && streakStatus.status === "error";
   const [loadFailed, setLoadFailed] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [doneTodayQuizzes, setDoneTodayQuizzes] = useState({ reading: false, listening: false, grammar: false });
@@ -417,11 +424,99 @@ export default function Dashboard() {
     }));
   };
 
+  // Study can finish its last review after the recap is dismissed or Home opens.
+  // Paint only an authoritative, current-account/day result, without refetching
+  // the entire Dashboard for a single badge.
+  useEffect(() => {
+    if (!user?.id || !active) return;
+    const userId = user.id;
+    const onConfirmed = (event: Event) => {
+      const result = (event as CustomEvent<ConfirmedStudyStreak>).detail;
+      if (!result || result.userId !== userId || dashboardAccountRef.current !== userId ||
+          result.day !== singaporeDay() || !Number.isInteger(result.count) || result.count < 0) return;
+      confirmedStudyStreakRef.current = result;
+      setStreakStatus({userId,day:result.day,status:"ready"});
+      refreshStreakBadge(n=>n+1);
+      setData(current => {
+        if (!current || dashboardAccountRef.current !== userId) return current;
+        const updated = { ...current, streak: result.count };
+        _dashboardCache.set(userId, updated); saveDashboardCache(userId, updated);
+        return updated;
+      });
+    };
+    const onPending = (event: Event) => {
+      const detail=(event as CustomEvent<{userId:string;day:string}>).detail;
+      if(detail?.userId===userId&&detail.day===singaporeDay()&&dashboardAccountRef.current===userId) refreshStreakBadge(n=>n+1);
+    };
+    window.addEventListener(STUDY_STREAK_CONFIRMED, onConfirmed);
+    window.addEventListener(STUDY_STREAK_PENDING, onPending);
+    return () => {window.removeEventListener(STUDY_STREAK_CONFIRMED, onConfirmed);window.removeEventListener(STUDY_STREAK_PENDING, onPending);};
+  }, [user?.id, active]);
+
+  // Recover durable queued reviews if Study was closed before its background
+  // upload finished. No requests on an ordinary empty queue. Retries stop when
+  // reconciled or when this authenticated Home view closes.
+  useEffect(() => {
+    if (!user?.id || !active) return;
+    const userId=user.id;
+    let cancelled=false, running=false, needsReconciliation=false, attempts=0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const current=()=>!cancelled&&dashboardAccountRef.current===userId;
+    const retry=async()=>{
+      if (!current()||running||!navigator.onLine) return;
+      if (!needsReconciliation&&!isStudyStreakPending(userId)&&!readReviewQueue(userId).length) return;
+      running=true; attempts++;
+      try {
+        if (readReviewQueue(userId).length) {
+          needsReconciliation=true;
+          const result=await flushReviewQueue(userId);
+          if (!current()) return;
+          if (result.flushed>0){invalidateStreak(userId);invalidateBadges(userId);}
+          if (result.remaining>0) return;
+        }
+        const day=singaporeDay();
+        const priorEvent=confirmedStudyStreakRef.current;
+        const requiresToday=isStudyStreakPending(userId,day);
+        let count=await reconcileStreakCached(userId,true);
+        if(requiresToday){
+          // Reconciliation can return yesterday’s valid streak before today’s ten
+          // reviews are recorded. Verify today’s actual credited date before
+          // clearing the pending badge or presenting a number.
+          const {data,error}=await supabase.from("profiles").select("streak_count,last_review_date").eq("id",userId).abortSignal(AbortSignal.timeout(10000)).maybeSingle();
+          if(error||!data||data.last_review_date!==day||!Number.isInteger(data.streak_count)||data.streak_count<1)return;
+          count=data.streak_count;
+        }
+        if (!current()||day!==singaporeDay()) return;
+        if (confirmedStudyStreakRef.current!==priorEvent){needsReconciliation=false;return;}
+        if (!Number.isInteger(count)||count<0) return;
+        needsReconciliation=false;
+        signalConfirmedStudyStreak(userId,day,count);
+      } catch(error) { if(current())console.warn("Home study recovery pending:",error); }
+      finally {
+        running=false;
+        if(current()&&navigator.onLine&&attempts<3&&(needsReconciliation||isStudyStreakPending(userId)||readReviewQueue(userId).length)) timer=setTimeout(retry,15000);
+      }
+    };
+    const wake=()=>{if(timer!==undefined){clearTimeout(timer);timer=undefined;}attempts=0;void retry();};
+    // Allocate a timer only for pending work; visibility/reconnect handles a
+    // later queue without polling the backend on an ordinary Home visit.
+    window.addEventListener("online",wake);window.addEventListener(STUDY_STREAK_PENDING,wake);document.addEventListener("visibilitychange",wake);
+    wake();
+    return()=>{cancelled=true;if(timer!==undefined)clearTimeout(timer);window.removeEventListener("online",wake);window.removeEventListener(STUDY_STREAK_PENDING,wake);document.removeEventListener("visibilitychange",wake);};
+  },[user?.id,active]);
+
   useEffect(() => {
     if (!user || !active) return;
     let cancelled = false;
     const controller = new AbortController();
-    const timeout = setTimeout(() => { controller.abort(); if (!cancelled) setLoadFailed(true); }, 15000);
+    const day=singaporeDay();
+    const markStreakLoadError=()=>{
+      if(cancelled||dashboardAccountRef.current!==user.id||day!==singaporeDay())return;
+      const confirmed=confirmedStudyStreakRef.current;
+      if(confirmed?.userId===user.id&&confirmed.day===day)return;
+      setStreakStatus({userId:user.id,day,status:"error"});
+    };
+    const timeout = setTimeout(() => { controller.abort(); if (!cancelled) {setLoadFailed(true);markStreakLoadError();} }, 15000);
     setLoadFailed(false);
     const load = async () => {
       const today = new Date().toLocaleDateString("en-CA");
@@ -435,6 +530,7 @@ export default function Dashboard() {
       // Keep Home responsive: reconcile the active streak alongside its existing
       // dashboard fetch, not in a sequential second round-trip.
       const priorStreak=peekReconciledStreak(user.id);
+      const confirmedAtStart=confirmedStudyStreakRef.current;
       const [dashboardResult, streakResult] = await Promise.all([
         supabase.rpc("get_dashboard_data", { p_today: today }).abortSignal(controller.signal),
         reconcileStreakCached(user.id).then(data=>({data,error:null as Error|null})).catch(error=>({data:null,error:error instanceof Error?error:new Error("Streak unavailable")})),
@@ -443,7 +539,7 @@ export default function Dashboard() {
       if (streakResult.error) console.warn("Dashboard streak reconciliation unavailable:", streakResult.error.message);
       clearTimeout(timeout);
       if (cancelled || controller.signal.aborted || dashboardAccountRef.current!==user.id) return;
-      if (error || !raw) { console.error("[dashboard load]", error?.code, error?.message); setLoadFailed(true); return; }
+      if (error || !raw) { console.error("[dashboard load]", error?.code, error?.message); setLoadFailed(true);markStreakLoadError(); return; }
 
       setDoneTodayQuizzes({
         reading: !!raw.done_today_quizzes?.reading,
@@ -452,11 +548,13 @@ export default function Dashboard() {
       });
 
       const streakMismatch=priorStreak!==undefined&&streakResult.data===priorStreak&&typeof raw.streak==="number"&&raw.streak!==priorStreak;
+      const confirmedDuringLoad = confirmedStudyStreakRef.current;
+      const useConfirmed = confirmedDuringLoad && confirmedDuringLoad !== confirmedAtStart && confirmedDuringLoad.userId === user.id && confirmedDuringLoad.day === singaporeDay();
       const fresh: ProfileScores = {
         name: raw.name ?? null,
         avatar_url: raw.avatar_url ?? null,
         referral_code: raw.referral_code ?? null,
-        streak: !streakMismatch&&typeof streakResult.data === "number" ? streakResult.data : (raw.streak ?? 0),
+        streak: useConfirmed ? confirmedDuringLoad!.count : !streakMismatch&&typeof streakResult.data === "number" ? streakResult.data : (raw.streak ?? 0),
         max_streak: raw.max_streak ?? 0,
         daily_count: raw.daily_count ?? 0,
         mastered_today: raw.mastered_today ?? 0,
@@ -489,15 +587,17 @@ export default function Dashboard() {
       saveDashboardCache(user.id, fresh);
       rememberProfileName(user.id, fresh.name);
       setData(fresh);
+      if(day===singaporeDay())setStreakStatus(streakMismatch&&!useConfirmed?null:{userId:user.id,day,status:useConfirmed||typeof streakResult.data==="number"?"ready":"error"});
       // A freshly observed profile can reveal another device changed the streak.
       // Never paint an older cached reconciliation over it; recheck off the load path.
-      if(streakMismatch)void reconcileStreakCached(user.id,false,raw.streak).then(reconciled=>{
-        if(cancelled||controller.signal.aborted||dashboardAccountRef.current!==user.id)return;
+      if(streakMismatch&&!useConfirmed)void reconcileStreakCached(user.id,false,raw.streak).then(reconciled=>{
+        if(cancelled||controller.signal.aborted||dashboardAccountRef.current!==user.id||day!==singaporeDay())return;
+        setStreakStatus({userId:user.id,day,status:"ready"});
         setData(current=>{
           if(current!==fresh)return current;
           const updated={...current,streak:reconciled};_dashboardCache.set(user.id,updated);saveDashboardCache(user.id,updated);return updated;
         });
-      }).catch(()=>{});
+      }).catch(()=>{if(confirmedStudyStreakRef.current===confirmedDuringLoad)markStreakLoadError();});
 
       // Catches badges that don't require hitting today's goal at all (mastery, JLPT
       // level, friends) — StudyView's own check (after updateStreak) only fires on a
@@ -515,14 +615,14 @@ export default function Dashboard() {
         }
       } catch(error){if(!cancelled)console.error("Error checking badges:",error);}
     };
-    void load().catch(err => { clearTimeout(timeout); if (!cancelled) { console.error("[dashboard load]", err); setLoadFailed(true); } });
+    void load().catch(err => { clearTimeout(timeout); if (!cancelled) { console.error("[dashboard load]", err); setLoadFailed(true);markStreakLoadError(); } });
     return () => { cancelled = true; clearTimeout(timeout); controller.abort(); };
     // Depend on user.id (a stable primitive), not the user object — Supabase's
     // onAuthStateChange emits a new object reference on every event (token refresh,
     // tab focus, etc.) even for the same session, which was re-triggering this whole
     // fetch-and-recompute sequence repeatedly and made the displayed numbers flicker.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id, loadAttempt, active]);
+  }, [user?.id, loadAttempt, active, streakDay]);
 
   // Reconcile only recorded qualifying study days. Never call update_streak
   // from a manual sync: that would award today before the daily goal is met.
@@ -544,12 +644,22 @@ export default function Dashboard() {
         });
         return;
       }
-      const reconciled=await reconcileStreakCached(user.id,true);
-      if(dashboardAccountRef.current!==user.id)return;
+      const day=singaporeDay();
+      const pendingToday=isStudyStreakPending(user.id,day);
+      let reconciled=await reconcileStreakCached(user.id,true);
+      if(dashboardAccountRef.current!==user.id||day!==singaporeDay())return;
+      if(pendingToday){
+        const {data:verified,error}=await supabase.from("profiles").select("streak_count,last_review_date").eq("id",user.id).abortSignal(AbortSignal.timeout(10000)).maybeSingle();
+        if(dashboardAccountRef.current!==user.id||day!==singaporeDay())return;
+        if(error||!verified||verified.last_review_date!==day||!Number.isInteger(verified.streak_count)||verified.streak_count<1){setStreakSyncResult({message:"Today’s streak is not ready yet. Check again later.",failed:true});return;}
+        reconciled=verified.streak_count;
+      }
       if (typeof reconciled !== "number" || !Number.isFinite(reconciled) || reconciled < 0) {
         throw new Error("Invalid streak response");
       }
       const previous = data?.streak ?? 0;
+      signalConfirmedStudyStreak(user.id,day,reconciled);
+      setStreakStatus({userId:user.id,day,status:"ready"});
       setData(current => {
         if (!current) return current;
         const updated = { ...current, streak: reconciled };
@@ -654,7 +764,7 @@ export default function Dashboard() {
               className="inline-flex shrink-0 items-center gap-1 bg-orange-50 border border-orange-100 px-2.5 py-1 rounded-full active:scale-95 transition-all"
             >
               <span>🔥</span>
-              <span className="text-[10px] font-black text-orange-600 whitespace-nowrap">{streak} day streak</span>
+              <span className="text-[10px] font-black text-orange-600 whitespace-nowrap">{streakReady ? `${streak} day streak` : streakUnavailable ? "Streak unavailable" : "Loading…"}</span>
               <Share2 size={10} className="text-orange-400" />
             </button>
           )}
@@ -1501,8 +1611,8 @@ export default function Dashboard() {
               className="bg-white rounded-[2rem] w-full max-w-xs p-6 flex flex-col gap-3 shadow-2xl"
             >
               <p className="text-center text-[10px] font-black uppercase tracking-widest text-slate-500">Your Day Streak</p>
-              <div className="text-center text-3xl font-black text-orange-600">🔥 {streak} days</div>
-              {streak > 0 && (
+              <div className="text-center text-3xl font-black text-orange-600">🔥 {streakReady ? `${streak} days` : streakUnavailable ? "Streak unavailable" : "Loading…"}</div>
+              {streakReady && streak > 0 && (
                 <ShareButton
                   preview
                   params={{ kind: "streak", cards: daily_count }}

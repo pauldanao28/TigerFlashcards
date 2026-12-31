@@ -42,7 +42,7 @@ import AddWordsSheet from "@/components/AddWordsSheet";
 import { FlashcardData } from "@/lib/types";
 import { getRecentlyReviewedPeek } from "@/lib/recentlyReviewedPeek";
 import { upsertScoreOrQueue, flushScoreQueue, readScoreQueue } from "@/lib/offlineScoreQueue";
-import {readWeakIds,signalWeakWordsMutation,WEAK_WORDS_UPDATED,reconcileStreakCached,invalidateStreak,invalidateBadges,checkBadgesCached,takeAwardedBadges} from "@/lib/activityReads";
+import {readWeakIds,signalWeakWordsMutation,WEAK_WORDS_UPDATED,reconcileStreakCached,invalidateStreak,signalConfirmedStudyStreak,signalPendingStudyStreak,invalidateBadges,checkBadgesCached,takeAwardedBadges} from "@/lib/activityReads";
 import {createMutationCoalescer,sgActivityDay} from "@/lib/activityReadCache";
 import { createStudyScoreFence, type StudyScorePayload } from "@/lib/studyScoreFence";
 import { enqueueReview, flushReviewQueue, readReviewQueue } from "@/lib/offlineReviewQueue";
@@ -528,18 +528,26 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   const [showStreakBanner, setShowStreakBanner] = useState(false);
   const [confirmedGoal, setConfirmedGoal] = useState<{ userId: string; day: string; count: number } | null>(null);
   const goalStreak = confirmedGoal && confirmedGoal.userId === user?.id && confirmedGoal.day === goalDay ? confirmedGoal.count : 0;
-  const [streakSyncing, setStreakSyncing] = useState(false);
   const streakSyncingRef = useRef(false);
-  const setStreakBusy = (busy: boolean) => { streakSyncingRef.current = busy; setStreakSyncing(busy); };
-  const [streakSyncFailed, setStreakSyncFailed] = useState(false);
+  const setStreakBusy = (busy: boolean) => { streakSyncingRef.current = busy; };
   const [sessionCards, setSessionCards] = useState(0);
   const [sessionPass, setSessionPass] = useState(0);
   const [sessionNewMastered, setSessionNewMastered] = useState(0);
   // All fullscreen achievements share one FIFO queue, including the existing
   // 10-Remembered recap. Only the front event is rendered at a time.
-  const [celebrationQueue, setCelebrationQueue] = useState<({ kind: "remembered" } | ExtraCelebration)[]>([]);
+  const [celebrationQueue, setCelebrationQueue] = useState<({ kind: "remembered"; userId: string; day: string } | ExtraCelebration)[]>([]);
   const activeCelebration = celebrationQueue[0] ?? null;
-  const showRecap = activeCelebration?.kind === "remembered";
+  const showRecap = activeCelebration?.kind === "remembered" && activeCelebration.userId === user?.id && activeCelebration.day === goalDay;
+  const [timedOutRecap, setTimedOutRecap] = useState<object | null>(null);
+  const recapBadgeTimedOut = timedOutRecap === activeCelebration;
+  useEffect(() => {
+    if (!showRecap || goalStreak > 0) return;
+    const timer = window.setTimeout(() => setTimedOutRecap(activeCelebration), 30000);
+    return () => window.clearTimeout(timer);
+  }, [showRecap, activeCelebration, goalStreak > 0]);
+  useEffect(() => {
+    setCelebrationQueue(prev => prev.filter(event => event.kind !== "remembered" || (event.userId === user?.id && event.day === goalDay)));
+  }, [user?.id, goalDay]);
   const dismissCelebration = () => setCelebrationQueue(prev => prev.slice(1));
   const enqueueExtra = (event: ExtraCelebration, key: string) => {
     if (!user || !claimCelebration(user.id, key)) return;
@@ -585,7 +593,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   useEffect(()=>{
     if(progressAccountRef.current!==user?.id||progressDayRef.current!==goalDay){
       progressAccountRef.current=user?.id??null;progressDayRef.current=goalDay;
-      goalFired.current=false;streakRequestDay.current=null;confirmedStreakDayRef.current=null;setConfirmedGoal(null);setStreakBusy(false);setStreakSyncFailed(false);
+      goalFired.current=false;streakRequestDay.current=null;confirmedStreakDayRef.current=null;setConfirmedGoal(null);setStreakBusy(false);
     }
   },[user?.id,goalDay]);
   const maxComboRef = useRef(0); // all-time best consecutive-correct streak, from DB
@@ -988,6 +996,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
             if (profileConfirmedToday && confirmedStreakDayRef.current !== todaySg) {
               confirmedStreakDayRef.current=todaySg;
               setConfirmedGoal({ userId: user.id, day: todaySg, count: p.streak_count });
+              signalConfirmedStudyStreak(user.id,todaySg,p.streak_count);
             }
             maxComboRef.current = Math.max(maxComboRef.current, p.max_streak || 0);
             // Repair verified missed days using saved review events. The SQL migration
@@ -1454,7 +1463,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     // Goal-met is the natural celebratory moment for a streak/mastery badge check —
     // see also Dashboard.tsx's on-load check, which catches badges (mastery, JLPT,
     // friends) that don't require hitting today's goal at all.
-    invalidateStreak(user.id);
+    signalConfirmedStudyStreak(user.id, requestDay, newStreak);
     void checkBadgesCached(user.id,true).then(()=>{
       if(studyAccountRef.current!==user.id||!activeRef.current)return;
       const keys=takeAwardedBadges(user.id);
@@ -1650,13 +1659,14 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
         if (dayRolled) {
           progressDayRef.current = todaySg;
           progressAccountRef.current=user.id;
-          goalFired.current = false;streakRequestDay.current=null;confirmedStreakDayRef.current=null;setConfirmedGoal(null);setStreakBusy(false);setStreakSyncFailed(false);
+          goalFired.current = false;streakRequestDay.current=null;confirmedStreakDayRef.current=null;setConfirmedGoal(null);setStreakBusy(false);
         }
         const prog = refreshGoalLocal(user.id).count;
         // >= rather than === — if prog ever overshoots exactly DAILY_GOAL (a rapid
         // double-grade race reading stale state, or dailyProgress already past it
         // from some prior desync), an exact-match check would never fire again for
         // the rest of the day, leaving the streak stuck.
+        if (prog >= DAILY_GOAL && confirmedStreakDayRef.current !== todaySg) signalPendingStudyStreak(user.id,todaySg);
         if (prog >= DAILY_GOAL && !goalFired.current) {
           // The recap is a client-side celebration of 10 Pass grades. Never
           // wait for a streak RPC, and never replay it after reopening the PWA.
@@ -1667,8 +1677,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           if (!alreadyShown) {
             try { localStorage.setItem(recapKey, "1"); } catch {}
             // Celebrate immediately, without guessing a streak number.
-            setStreakSyncFailed(false);
-            setCelebrationQueue(prev => [...prev, { kind: "remembered" }]);
+            setCelebrationQueue(prev => [...prev, { kind: "remembered", userId: user.id, day: todaySg }]);
             navigator.vibrate?.([100, 50, 100, 50, 200]);
           }
         }
@@ -1678,12 +1687,10 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           // fails, rather than showing the popup a second time.
           streakRequestDay.current = todaySg;
           setStreakBusy(true);
-          setStreakSyncFailed(false);
           updateStreak().then((newStreak) => {
             if(studyAccountRef.current!==user.id || progressDayRef.current!==todaySg)return;
             if (newStreak == null) {
               if (streakRequestDay.current === todaySg) streakRequestDay.current = null;
-              setStreakSyncFailed(true);
               return;
             }
             notifyFriendsGoalMet();
@@ -1694,7 +1701,6 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
             console.error("Streak update failed:", error);
             if(studyAccountRef.current!==user.id || progressDayRef.current!==todaySg)return;
             if (streakRequestDay.current === todaySg) streakRequestDay.current = null;
-            setStreakSyncFailed(true);
           }).finally(() => {if(studyAccountRef.current===user.id&&progressDayRef.current===todaySg)setStreakBusy(false);});
         }
       }
@@ -1796,20 +1802,13 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
           streakSyncingRef.current) return;
       inFlight = true;
       setStreakBusy(true);
-      setStreakSyncFailed(false);
       try {
         const result = await updateStreak();
         if (cancelled || progressDayRef.current !== today) return;
-        if (result == null) {
-          setStreakSyncFailed(true);
-        } else {
-          streakRequestDay.current = today;
-          setStreakSyncFailed(false);
-        }
+        if (result != null) streakRequestDay.current = today;
       } catch (error) {
         if (!cancelled) {
           console.error("Automatic streak retry failed:", error);
-          setStreakSyncFailed(true);
         }
       } finally {
         inFlight = false;
@@ -3658,40 +3657,14 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
               </div>
 
               <div className="w-full rounded-2xl bg-orange-50 border border-orange-100 px-4 py-3 text-center">
-                <p className="text-xl font-black text-orange-600 tabular-nums">
-                  🔥 {goalStreak > 0 ? `${goalStreak} Day Streak` : "Goal reached!"}
+                <p className="text-xl font-black text-orange-600 tabular-nums" role="status" aria-live="polite">
+                  🔥 {goalStreak > 0 ? `${goalStreak} Day Streak` : recapBadgeTimedOut ? "Goal reached!" : "Loading…"}
                 </p>
                 <p className="text-[10px] font-bold text-orange-500 mt-1">
-                  {goalStreak > 0 ? "Keep it up!" : streakSyncFailed ? "Streak not updated yet. Try again." : "10 cards remembered today!"}
+                  {goalStreak > 0 ? "Keep it up!" : "10 cards remembered today!"}
                 </p>
               </div>
 
-              {streakSyncFailed && goalStreak === 0 && (
-                <button
-                  type="button"
-                  disabled={streakSyncing}
-                  onClick={() => {
-                    if (streakSyncingRef.current || !user || confirmedStreakDayRef.current === singaporeDay()) return;
-                    const retryDay = singaporeDay();
-                    setStreakBusy(true);
-                    setStreakSyncFailed(false);
-                    void updateStreak().then(newStreak => {
-                      if (studyAccountRef.current!==user.id || progressDayRef.current!==retryDay) return;
-                      if (newStreak == null) {
-                        setStreakSyncFailed(true);
-                        return;
-                      }
-                      streakRequestDay.current = retryDay;
-                    }).catch(error => {
-                      console.error("Streak retry failed:", error);
-                      if (studyAccountRef.current===user.id && progressDayRef.current===retryDay) setStreakSyncFailed(true);
-                    }).finally(() => {if(studyAccountRef.current===user.id&&progressDayRef.current===retryDay)setStreakBusy(false);});
-                  }}
-                  className="text-xs font-black text-orange-600 underline underline-offset-4"
-                >
-                  Try again
-                </button>
-              )}
 
               <div className="w-full grid grid-cols-3 gap-3">
                 <div className="bg-slate-50 rounded-2xl p-3 text-center">
