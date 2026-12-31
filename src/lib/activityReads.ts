@@ -3,6 +3,35 @@ import {invalidateRescueProgress} from "./weakRescueClient";
 import {createActivityReadCache,activityKey,sgActivityDay} from "./activityReadCache";
 export const WEAK_WORDS_UPDATED="flashkado:weak-words-updated";
 export const EXPLAINED_LINES_UPDATED="flashkado:explained-lines-updated";
+export const STUDY_STREAK_CONFIRMED="flashkado:study-streak-confirmed";
+export const STUDY_STREAK_PENDING="flashkado:study-streak-pending";
+const pendingStreakDays=new Map<string,string>();
+const pendingStreakKey=(userId:string,day:string)=>`flashkado-streak-pending-${userId}-${day}`;
+export function isStudyStreakPending(userId:string,day=sgActivityDay()):boolean {
+  if(day!==sgActivityDay())return false;
+  if(pendingStreakDays.get(userId)===day)return true;
+  try{return localStorage.getItem(pendingStreakKey(userId,day))==="1";}catch{return false;}
+}
+export function signalPendingStudyStreak(userId:string,day:string){
+  if(day!==sgActivityDay()||isStudyStreakPending(userId,day))return;
+  pendingStreakDays.set(userId,day);
+  try{localStorage.setItem(pendingStreakKey(userId,day),"1");}catch{}
+  if(typeof window!=="undefined")window.dispatchEvent(new CustomEvent(STUDY_STREAK_PENDING,{detail:{userId,day}}));
+}
+export type ConfirmedStudyStreak={userId:string;day:string;count:number};
+// A generic reconciliation can return a valid prior-day count. It must never
+// clear a newly pending today marker without explicit same-day credit evidence.
+export function signalConfirmedStudyStreak(userId:string,day:string,count:number,todayCredited=false):boolean {
+  if(day!==sgActivityDay()||!Number.isInteger(count)||count<0||(todayCredited&&count<1))return false;
+  if(isStudyStreakPending(userId,day)&&!todayCredited)return false;
+  if(todayCredited){
+    pendingStreakDays.delete(userId);
+    try{localStorage.removeItem(pendingStreakKey(userId,day));}catch{}
+  }
+  invalidateStreak(userId);
+  if(typeof window!=="undefined")window.dispatchEvent(new CustomEvent<ConfirmedStudyStreak>(STUDY_STREAK_CONFIRMED,{detail:{userId,day,count}}));
+  return true;
+}
 type StruggleRow={card_id:string;fail_count:number;reflex_fail_count:number|null};
 export type DailyStruggleDetail={card_id:string;fail_count:number;reflex_fail_count:number;japanese:string;reading:string;english:string;jlpt_level:string|null;partOfSpeech:string|null};
 export type DailyExplainedLine={source:"reader"|"watch";line_text:string;source_title:string|null;explain_count:number};
