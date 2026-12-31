@@ -1,10 +1,12 @@
 "use client";
-import {useCallback,useEffect,useId,useRef,useState} from "react";
+import {useCallback,useEffect,useId,useRef,useState,type PointerEvent as ReactPointerEvent} from "react";
 import Link from "next/link";
+import {useRouter} from "next/navigation";
 import {ChevronRight,ChevronLeft,X,BookOpen,Pencil,BookText,Headphones,Mic} from "lucide-react";
 import {useRoutineCount} from "@/context/RoutineCountContext";
 import {COUNT_SKILLS,normalizeTargets,type CountSkill} from "@/lib/routineCountModel";
 type ActivityChoice={label:string;href:string;hint?:string};
+type PracticeDrag={pointerId:number;skill:CountSkill;account:string;startX:number;startY:number;moved:boolean;tab:HTMLButtonElement};
 const ACTIVITIES:Array<{id:CountSkill;label:string;short:string;Icon:typeof BookOpen;choices:ActivityChoice[]}>=[
  {id:"vocabulary",label:"Vocabulary",short:"Vocab",Icon:BookOpen,choices:[
   {label:"Study / Reflex mode",href:"/study",hint:"Choose Reflex in Study"},
@@ -37,7 +39,7 @@ const ACTIVITIES:Array<{id:CountSkill;label:string;short:string;Icon:typeof Book
  ]},
 ];
 export default function DailyJapaneseRoutine({embedded=false}:{reviewsToday?:number;reviewGoal?:number;embedded?:boolean}){
- const routine=useRoutineCount();
+ const routine=useRoutineCount(),router=useRouter();
  const [expanded,setExpanded]=useState(false),[editing,setEditing]=useState(false),[saving,setSaving]=useState(false);
  const [draft,setDraft]=useState(routine.targets);
  const [activeSkill,setActiveSkill]=useState<CountSkill|null>(null);
@@ -47,12 +49,81 @@ export default function DailyJapaneseRoutine({embedded=false}:{reviewsToday?:num
  const tabRefs=useRef<Partial<Record<CountSkill,HTMLButtonElement|null>>>({});
  const returnSkill=useRef<CountSkill|null>(null);
  const pickerId=useId();
+ const dragRef=useRef<PracticeDrag|null>(null);
+ const pressedPointers=useRef(new Set<number>());
+ const suppressRowClick=useRef(false);
+ const [dragIndex,setDragIndex]=useState<number|null>(null);
+ const cancelDrag=useCallback(()=>{
+  const drag=dragRef.current;
+  dragRef.current=null;setDragIndex(null);
+  if(drag){
+   suppressRowClick.current=true;
+   try{if(drag.tab.hasPointerCapture(drag.pointerId))drag.tab.releasePointerCapture(drag.pointerId)}catch{/* capture already gone */}
+  }
+ },[]);
+
  const selected=ACTIVITIES.find(a=>a.id===activeSkill);
  const changeSkill=(id:CountSkill)=>setActiveSkill(id);
  const beginPractice=(id:CountSkill)=>{returnSkill.current=id;changeSkill(id)};
- const backToOverview=()=>setActiveSkill(null);
- const close=useCallback((restoreFocus=true)=>{if(!saving){setExpanded(false);setEditing(false);setActiveSkill(null);returnSkill.current=null;if(restoreFocus)triggerRef.current?.focus()}},[saving]);
- useEffect(()=>{setExpanded(false);setEditing(false);setSaving(false);setActiveSkill(null);returnSkill.current=null;},[routine.account]);
+ const backToOverview=()=>{cancelDrag();setActiveSkill(null)};
+ const close=useCallback((restoreFocus=true)=>{if(!saving){cancelDrag();setExpanded(false);setEditing(false);setActiveSkill(null);returnSkill.current=null;if(restoreFocus)triggerRef.current?.focus()}},[saving,cancelDrag]);
+ useEffect(()=>{cancelDrag();pressedPointers.current.clear();setExpanded(false);setEditing(false);setSaving(false);setActiveSkill(null);returnSkill.current=null;},[routine.account,cancelDrag]);
+ // Capture second fingers even outside the tab or panel. A fresh independent press
+ // clears click suppression; the cancelled gesture may not navigate via a native click.
+ useEffect(()=>{
+  if(!expanded)return;
+  const down=(e:PointerEvent)=>{
+   const pointers=pressedPointers.current;
+   if(pointers.size===0&&!dragRef.current)suppressRowClick.current=false;
+   pointers.add(e.pointerId);
+   const drag=dragRef.current;
+   if(drag&&drag.pointerId!==e.pointerId)cancelDrag();
+  };
+  const up=(e:PointerEvent)=>{pressedPointers.current.delete(e.pointerId)};
+  const cancelled=(e:PointerEvent)=>{up(e);if(dragRef.current?.pointerId===e.pointerId)cancelDrag()};
+  const blur=()=>{pressedPointers.current.clear();cancelDrag()};
+  document.addEventListener("pointerdown",down,true);
+  document.addEventListener("pointerup",up,true);
+  document.addEventListener("pointercancel",cancelled,true);
+  window.addEventListener("blur",blur);
+  return ()=>{
+   document.removeEventListener("pointerdown",down,true);
+   document.removeEventListener("pointerup",up,true);
+   document.removeEventListener("pointercancel",cancelled,true);
+   window.removeEventListener("blur",blur);
+   pressedPointers.current.clear();cancelDrag();
+  };
+ },[expanded,cancelDrag]);
+ const hitChoice=(drag:PracticeDrag,x:number,y:number)=>{
+  const row=document.elementFromPoint(x,y)?.closest<HTMLElement>("[data-practice-choice]");
+  if(!row||!listRef.current?.contains(row)||row.dataset.practiceSkill!==drag.skill)return null;
+  const index=Number(row.dataset.practiceChoice);
+  const activity=ACTIVITIES.find(a=>a.id===drag.skill);
+  return Number.isInteger(index)&&index>=0&&activity?.choices[index]?index:null;
+ };
+ const startDrag=(e:ReactPointerEvent<HTMLButtonElement>,skill:CountSkill)=>{
+  if(!e.isPrimary||e.pointerType!=="touch"||e.button!==0||!routine.account||pressedPointers.current.size>1||dragRef.current)return;
+  const tab=e.currentTarget;
+  try{tab.setPointerCapture(e.pointerId)}catch{return}
+  dragRef.current={pointerId:e.pointerId,skill,account:routine.account,startX:e.clientX,startY:e.clientY,moved:false,tab};
+  suppressRowClick.current=false;
+  changeSkill(skill);
+ };
+ const moveDrag=(e:ReactPointerEvent<HTMLButtonElement>)=>{
+  const drag=dragRef.current;if(!drag||drag.pointerId!==e.pointerId)return;
+  if(drag.account!==routine.account||activeSkill!==drag.skill){cancelDrag();return}
+  if(!drag.moved&&Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)<8)return;
+  drag.moved=true;setDragIndex(hitChoice(drag,e.clientX,e.clientY));
+ };
+ const finishDrag=(e:ReactPointerEvent<HTMLButtonElement>)=>{
+  const drag=dragRef.current;if(!drag||drag.pointerId!==e.pointerId)return;
+  const index=drag.moved&&drag.account===routine.account&&activeSkill===drag.skill?hitChoice(drag,e.clientX,e.clientY):null;
+  const href=index===null?undefined:ACTIVITIES.find(a=>a.id===drag.skill)?.choices[index]?.href;
+  cancelDrag();
+  if(href){close(false);router.push(href)}
+ };
+ const stopDrag=(e:ReactPointerEvent<HTMLButtonElement>)=>{if(dragRef.current?.pointerId===e.pointerId)cancelDrag()};
+
  useEffect(()=>{
   if(!expanded)return;
   if(activeSkill){tabRefs.current[activeSkill]?.focus();if(listRef.current)listRef.current.scrollTop=0}
@@ -85,9 +156,10 @@ export default function DailyJapaneseRoutine({embedded=false}:{reviewsToday?:num
   <div className="mt-3 grid grid-cols-5 gap-2" aria-label="Five daily activity counts">
    {ACTIVITIES.map(({id,short,Icon})=><div key={id} className="min-w-0 text-center"><Icon size={16} className="mx-auto mb-1 text-indigo-500"/><p className="truncate text-[9px] text-slate-600 font-semibold">{short}</p><p className="my-1 text-xs font-black tabular-nums text-slate-800">{routine.targets[id]?routine.counts[id]+"/"+routine.targets[id]:"Off"}</p>{bar(id)}{routine.pending[id]>0&&<p className="mt-1 text-[9px] text-amber-700">+{routine.pending[id]} pending</p>}</div>)}
   </div>
+  {/* The picker reserves room for its longest six-choice list; the safe viewport caps height. */}
   {expanded&&<div className="fixed inset-0 z-[240] flex items-end justify-center sm:items-center">
    <button type="button" aria-label="Close daily routine" tabIndex={-1} onClick={()=>close()} className="absolute inset-0 bg-slate-900/50"/>
-   <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={pickerId+"-title"} className="relative z-10 flex max-h-[92dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl">
+   <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={pickerId+"-title"} className={`relative z-10 flex max-h-[92dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl ${selected?"h-[min(31rem,92dvh)]":""}`}>
     <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 px-4 py-3">
      {selected&&<button type="button" aria-label="Back to daily routine" onClick={backToOverview} className="flex size-11 shrink-0 items-center justify-center rounded-full border border-slate-200 focus-visible:outline-2 focus-visible:outline-indigo-600"><ChevronLeft size={20} aria-hidden="true"/></button>}
      <div className="min-w-0 flex-1"><p className="text-[10px] font-black uppercase text-indigo-600">毎日の日本語練習</p><h2 id={pickerId+"-title"} className="text-lg font-black text-slate-900">{selected?"Practice Activities":"Daily Japanese Routine"}</h2>{!selected&&<p className="text-xs text-slate-500">{statusText}</p>}</div>
@@ -96,12 +168,13 @@ export default function DailyJapaneseRoutine({embedded=false}:{reviewsToday?:num
     {selected?<div className="flex min-h-0 flex-1 flex-col">
      <div role="tablist" aria-label="Practice skills" className="grid shrink-0 grid-cols-5 gap-1 border-b border-slate-100 px-2 py-3">
       {ACTIVITIES.map(({id,label,short,Icon},i)=><button key={id} type="button" role="tab" id={pickerId+"-tab-"+id} ref={el=>{tabRefs.current[id]=el}} aria-label={label} aria-selected={id===activeSkill} aria-controls={pickerId+"-panel"} tabIndex={id===activeSkill?0:-1} onClick={()=>changeSkill(id)}
-       onKeyDown={e=>{let index=i;if(e.key==="ArrowRight")index=(i+1)%ACTIVITIES.length;else if(e.key==="ArrowLeft")index=(i+ACTIVITIES.length-1)%ACTIVITIES.length;else if(e.key==="Home")index=0;else if(e.key==="End")index=ACTIVITIES.length-1;else return;e.preventDefault();changeSkill(ACTIVITIES[index].id)}}
-       className={`flex min-h-[44px] min-w-0 flex-col items-center justify-center gap-1 rounded-xl px-0.5 py-2 text-[10px] font-bold leading-tight focus-visible:outline-2 focus-visible:outline-indigo-600 ${id===activeSkill?"bg-indigo-600 text-white":"bg-slate-50 text-slate-700"}`}><Icon size={18} aria-hidden="true"/><span className="break-words">{short}</span></button>)}
+       onPointerDown={e=>startDrag(e,id)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={stopDrag} onLostPointerCapture={stopDrag}
+       onKeyDown={e=>{let index=i;if(e.key==="ArrowRight")index=(i+1)%ACTIVITIES.length;else if(e.key==="ArrowLeft")index=(i+ACTIVITIES.length-1)%ACTIVITIES.length;else if(e.key==="Home")index=0;else if(e.key==="End")index=ACTIVITIES.length-1;else return;e.preventDefault();cancelDrag();changeSkill(ACTIVITIES[index].id)}}
+       className={`flex touch-none select-none min-h-[44px] min-w-0 flex-col items-center justify-center gap-1 rounded-xl px-0.5 py-2 text-[10px] font-bold leading-tight focus-visible:outline-2 focus-visible:outline-indigo-600 ${id===activeSkill?"bg-indigo-600 text-white":"bg-slate-50 text-slate-700"}`}><Icon size={18} aria-hidden="true"/><span className="break-words">{short}</span></button>)}
      </div>
-     <div ref={listRef} role="tabpanel" id={pickerId+"-panel"} aria-labelledby={pickerId+"-tab-"+selected.id} className="min-h-0 overflow-y-auto px-4 pb-8 pt-3 sm:px-5">
+     <div ref={listRef} role="tabpanel" id={pickerId+"-panel"} aria-labelledby={pickerId+"-tab-"+selected.id} className="min-h-0 flex-1 overflow-y-auto px-4 pb-8 pt-3 sm:px-5">
       <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white">
-       {selected.choices.map(({label:choiceLabel,href,hint})=><li key={choiceLabel}><Link href={href} prefetch={false} onNavigate={()=>close(false)} className="flex min-h-[44px] items-center justify-between gap-2 px-3 py-2 text-xs text-slate-700 focus-visible:outline-2 focus-visible:outline-indigo-600"><span><span className="block font-bold">{choiceLabel}</span>{hint&&<span className="mt-0.5 block text-slate-500">{hint}</span>}</span><ChevronRight size={14} aria-hidden="true" className="shrink-0 text-slate-400"/></Link></li>)}
+       {selected.choices.map(({label:choiceLabel,href,hint},i)=><li key={choiceLabel}><Link href={href} prefetch={false} data-practice-choice={i} data-practice-skill={selected.id} onClick={e=>{if((e.detail!==0||(e.nativeEvent as PointerEvent)?.pointerType)&&(dragRef.current||suppressRowClick.current))e.preventDefault()}} onNavigate={()=>close(false)} className={`flex min-h-[44px] items-center justify-between gap-2 px-3 py-2 text-xs focus-visible:outline-2 focus-visible:outline-indigo-600 ${dragIndex===i?"bg-indigo-100 text-indigo-900 ring-2 ring-inset ring-indigo-400":"text-slate-700"}`}><span><span className="block font-bold">{choiceLabel}</span>{hint&&<span className="mt-0.5 block text-slate-500">{hint}</span>}</span><ChevronRight size={14} aria-hidden="true" className="shrink-0 text-slate-400"/></Link></li>)}
       </ul>
      </div>
     </div>:<div className="min-h-0 overflow-y-auto px-5 pb-8">
