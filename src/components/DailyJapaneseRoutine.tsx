@@ -1,7 +1,7 @@
 "use client";
 import {useCallback,useEffect,useId,useRef,useState} from "react";
 import Link from "next/link";
-import {ChevronRight,ChevronDown,X,BookOpen,Pencil,BookText,Headphones,Mic} from "lucide-react";
+import {ChevronRight,ChevronLeft,X,BookOpen,Pencil,BookText,Headphones,Mic} from "lucide-react";
 import {useRoutineCount} from "@/context/RoutineCountContext";
 import {COUNT_SKILLS,normalizeTargets,type CountSkill} from "@/lib/routineCountModel";
 type ActivityChoice={label:string;href:string;hint?:string};
@@ -42,11 +42,36 @@ export default function DailyJapaneseRoutine({embedded=false}:{reviewsToday?:num
  const [draft,setDraft]=useState(routine.targets);
  const [activeSkill,setActiveSkill]=useState<CountSkill|null>(null);
  const triggerRef=useRef<HTMLButtonElement>(null),closeRef=useRef<HTMLButtonElement>(null);
+ const dialogRef=useRef<HTMLDivElement>(null),listRef=useRef<HTMLDivElement>(null);
+ const practiceRefs=useRef<Partial<Record<CountSkill,HTMLButtonElement|null>>>({});
+ const tabRefs=useRef<Partial<Record<CountSkill,HTMLButtonElement|null>>>({});
+ const returnSkill=useRef<CountSkill|null>(null);
  const pickerId=useId();
- const close=useCallback((restoreFocus=true)=>{if(!saving){setExpanded(false);setEditing(false);setActiveSkill(null);if(restoreFocus)triggerRef.current?.focus()}},[saving]);
- useEffect(()=>{setExpanded(false);setEditing(false);setSaving(false);setActiveSkill(null);},[routine.account]);
- useEffect(()=>{if(expanded)closeRef.current?.focus()},[expanded]);
- useEffect(()=>{if(!expanded)return;const key=(e:KeyboardEvent)=>{if(e.key==="Escape"&&!saving){e.preventDefault();close()}};document.addEventListener("keydown",key);return ()=>document.removeEventListener("keydown",key)},[expanded,saving,close]);
+ const selected=ACTIVITIES.find(a=>a.id===activeSkill);
+ const changeSkill=(id:CountSkill)=>setActiveSkill(id);
+ const beginPractice=(id:CountSkill)=>{returnSkill.current=id;changeSkill(id)};
+ const backToOverview=()=>setActiveSkill(null);
+ const close=useCallback((restoreFocus=true)=>{if(!saving){setExpanded(false);setEditing(false);setActiveSkill(null);returnSkill.current=null;if(restoreFocus)triggerRef.current?.focus()}},[saving]);
+ useEffect(()=>{setExpanded(false);setEditing(false);setSaving(false);setActiveSkill(null);returnSkill.current=null;},[routine.account]);
+ useEffect(()=>{
+  if(!expanded)return;
+  if(activeSkill){tabRefs.current[activeSkill]?.focus();if(listRef.current)listRef.current.scrollTop=0}
+  else if(returnSkill.current){practiceRefs.current[returnSkill.current]?.focus();returnSkill.current=null}
+  else closeRef.current?.focus();
+ },[expanded,activeSkill]);
+ useEffect(()=>{
+  if(!expanded)return;
+  const key=(e:KeyboardEvent)=>{
+   if(e.key==="Escape"&&!saving){e.preventDefault();close();return}
+   if(e.key!=="Tab")return;
+   const dialog=dialogRef.current;if(!dialog)return;
+   const items=Array.from(dialog.querySelectorAll<HTMLElement>('button:not([disabled]),a[href],input:not([disabled]),[tabindex]')).filter(el=>el.tabIndex>=0&&el.getClientRects().length>0);
+   const first=items[0],last=items[items.length-1];if(!first||!last){e.preventDefault();return}
+   const focused=document.activeElement;
+   if(!dialog.contains(focused)||(e.shiftKey?focused===first:focused===last)){e.preventDefault();(e.shiftKey?last:first).focus()}
+  };
+  document.addEventListener("keydown",key);return ()=>document.removeEventListener("keydown",key)
+ },[expanded,saving,close]);
  if(!routine.account)return null;
  const enabled=COUNT_SKILLS.filter(k=>routine.targets[k]>0),done=enabled.filter(k=>routine.counts[k]>=routine.targets[k]).length;
  const statusText=routine.status==="loading"?"Loading today’s activity…":routine.status==="synced"?"Synced":routine.status==="offline"?"Offline · pending saved locally":routine.status==="pending"?"Waiting to sync": "Sync needs attention";
@@ -54,7 +79,7 @@ export default function DailyJapaneseRoutine({embedded=false}:{reviewsToday?:num
  function bar(k:CountSkill){const target=routine.targets[k],value=routine.counts[k];return <div className="h-1.5 overflow-hidden rounded-full bg-slate-100" role="progressbar" aria-label={k+" daily count"} aria-valuemin={0} aria-valuemax={Math.max(1,target)} aria-valuenow={Math.min(value,target)}><div className={`h-full rounded-full transition-all ${target>0&&value>=target?"bg-emerald-500":"bg-indigo-500"}`} style={{width:ratio(k)+"%"}}/></div>}
  async function save(){setSaving(true);const ok=await routine.saveTargets(normalizeTargets(draft));setSaving(false);if(ok)setEditing(false);}
  return <section className={embedded?"mt-4 border-t border-slate-100 pt-4":"mx-4 mt-4 max-w-2xl md:mx-auto rounded-2xl border border-indigo-100 bg-white p-4 shadow-sm"} aria-label="Daily Japanese routine">
-  <button type="button" ref={triggerRef} onClick={()=>{setActiveSkill(null);setExpanded(true)}} aria-haspopup="dialog" aria-expanded={expanded} className="flex w-full items-center justify-between gap-3 text-left">
+  <button type="button" ref={triggerRef} onClick={()=>{returnSkill.current=null;setActiveSkill(null);setExpanded(true)}} aria-haspopup="dialog" aria-expanded={expanded} className="flex w-full items-center justify-between gap-3 text-left">
    <div><p className="text-sm font-black text-slate-900">Daily Routine</p><p className="mt-0.5 text-xs text-slate-500">{done}/{enabled.length} goals complete · {statusText}</p></div><ChevronRight size={18} className="text-slate-500 shrink-0"/>
   </button>
   <div className="mt-3 grid grid-cols-5 gap-2" aria-label="Five daily activity counts">
@@ -62,24 +87,34 @@ export default function DailyJapaneseRoutine({embedded=false}:{reviewsToday?:num
   </div>
   {expanded&&<div className="fixed inset-0 z-[240] flex items-end justify-center sm:items-center">
    <button type="button" aria-label="Close daily routine" tabIndex={-1} onClick={()=>close()} className="absolute inset-0 bg-slate-900/50"/>
-   <div role="dialog" aria-modal="true" aria-labelledby={pickerId+"-title"} className="relative z-10 flex max-h-[92dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl">
-    <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4"><div><p className="text-[10px] font-black uppercase text-indigo-600">毎日の日本語練習</p><h2 id={pickerId+"-title"} className="text-lg font-black text-slate-900">Daily Japanese Routine</h2><p className="text-xs text-slate-500">{statusText}</p></div><button type="button" ref={closeRef} onClick={()=>close()} aria-label="Close routine" className="rounded-full border border-slate-200 p-2"><X size={20}/></button></div>
-    <div className="overflow-y-auto px-5 pb-8">
+   <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={pickerId+"-title"} className="relative z-10 flex max-h-[92dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl">
+    <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 px-4 py-3">
+     {selected&&<button type="button" aria-label="Back to daily routine" onClick={backToOverview} className="flex size-11 shrink-0 items-center justify-center rounded-full border border-slate-200 focus-visible:outline-2 focus-visible:outline-indigo-600"><ChevronLeft size={20} aria-hidden="true"/></button>}
+     <div className="min-w-0 flex-1"><p className="text-[10px] font-black uppercase text-indigo-600">毎日の日本語練習</p><h2 id={pickerId+"-title"} className="text-lg font-black text-slate-900">{selected?"Practice Activities":"Daily Japanese Routine"}</h2>{!selected&&<p className="text-xs text-slate-500">{statusText}</p>}</div>
+     <button type="button" ref={closeRef} onClick={()=>close()} aria-label="Close routine" className="flex size-11 shrink-0 items-center justify-center rounded-full border border-slate-200 focus-visible:outline-2 focus-visible:outline-indigo-600"><X size={20}/></button>
+    </div>
+    {selected?<div className="flex min-h-0 flex-1 flex-col">
+     <div role="tablist" aria-label="Practice skills" className="grid shrink-0 grid-cols-5 gap-1 border-b border-slate-100 px-2 py-3">
+      {ACTIVITIES.map(({id,label,short,Icon},i)=><button key={id} type="button" role="tab" id={pickerId+"-tab-"+id} ref={el=>{tabRefs.current[id]=el}} aria-label={label} aria-selected={id===activeSkill} aria-controls={pickerId+"-panel"} tabIndex={id===activeSkill?0:-1} onClick={()=>changeSkill(id)}
+       onKeyDown={e=>{let index=i;if(e.key==="ArrowRight")index=(i+1)%ACTIVITIES.length;else if(e.key==="ArrowLeft")index=(i+ACTIVITIES.length-1)%ACTIVITIES.length;else if(e.key==="Home")index=0;else if(e.key==="End")index=ACTIVITIES.length-1;else return;e.preventDefault();changeSkill(ACTIVITIES[index].id)}}
+       className={`flex min-h-[44px] min-w-0 flex-col items-center justify-center gap-1 rounded-xl px-0.5 py-2 text-[10px] font-bold leading-tight focus-visible:outline-2 focus-visible:outline-indigo-600 ${id===activeSkill?"bg-indigo-600 text-white":"bg-slate-50 text-slate-700"}`}><Icon size={18} aria-hidden="true"/><span className="break-words">{short}</span></button>)}
+     </div>
+     <div ref={listRef} role="tabpanel" id={pickerId+"-panel"} aria-labelledby={pickerId+"-tab-"+selected.id} className="min-h-0 overflow-y-auto px-4 pb-8 pt-3 sm:px-5">
+      <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white">
+       {selected.choices.map(({label:choiceLabel,href,hint})=><li key={choiceLabel}><Link href={href} prefetch={false} onNavigate={()=>close(false)} className="flex min-h-[44px] items-center justify-between gap-2 px-3 py-2 text-xs text-slate-700 focus-visible:outline-2 focus-visible:outline-indigo-600"><span><span className="block font-bold">{choiceLabel}</span>{hint&&<span className="mt-0.5 block text-slate-500">{hint}</span>}</span><ChevronRight size={14} aria-hidden="true" className="shrink-0 text-slate-400"/></Link></li>)}
+      </ul>
+     </div>
+    </div>:<div className="min-h-0 overflow-y-auto px-5 pb-8">
      <div className="mt-3 flex items-center justify-between gap-2"><span className="text-xs text-slate-500">Counts reset at Singapore midnight.</span>{!editing&&<button type="button" onClick={()=>{setDraft(routine.targets);setActiveSkill(null);setEditing(true)}} className="rounded-lg border border-indigo-200 px-3 py-1.5 text-xs font-bold text-indigo-700">Adjust goals</button>}</div>
-     <div className="mt-3 space-y-3">{ACTIVITIES.map(({id,label,choices,Icon})=><div key={id} className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+     <div className="mt-3 space-y-3">{ACTIVITIES.map(({id,label,Icon})=><div key={id} className="rounded-xl border border-slate-100 bg-slate-50 p-3">
       <div className="flex items-center gap-2"><Icon size={16} className="text-indigo-600"/><span className="flex-1 text-sm font-bold text-slate-800">{label}</span><span className="text-xs font-bold tabular-nums text-slate-700">{routine.targets[id]?routine.counts[id]+"/"+routine.targets[id]:"Goal off"}</span></div>
       <div className="mt-2">{bar(id)}</div>{routine.pending[id]>0&&<p className="mt-1 text-xs text-amber-700">{routine.pending[id]} completed locally · awaiting validation</p>}
-      {editing?<label className="mt-2 flex items-center gap-2 text-xs text-slate-600">Daily count <input type="number" min={0} max={100} step={1} value={draft[id]} onChange={e=>setDraft(v=>({...v,[id]:Math.max(0,Math.min(100,Math.trunc(Number(e.target.value)||0)))}))} className="w-20 rounded-md border bg-white px-2 py-1"/></label>:<div className="mt-2">
-       <button type="button" aria-expanded={activeSkill===id} aria-controls={pickerId+"-"+id} onClick={()=>setActiveSkill(current=>current===id?null:id)} className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 text-left text-xs font-bold text-slate-700 focus-visible:outline-2 focus-visible:outline-indigo-600">Practice {label}<ChevronDown size={16} aria-hidden="true" className={activeSkill===id?"rotate-180":""}/></button>
-       <ul id={pickerId+"-"+id} hidden={activeSkill!==id} className="mt-2 divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
-        {activeSkill===id&&choices.map(({label:choiceLabel,href,hint})=><li key={choiceLabel}><Link href={href} prefetch={false} onNavigate={()=>close(false)} className="flex min-h-[44px] items-center justify-between gap-2 px-3 py-2 text-xs text-slate-700 focus-visible:outline-2 focus-visible:outline-indigo-600"><span><span className="block font-bold">{choiceLabel}</span>{hint&&<span className="mt-0.5 block text-slate-500">{hint}</span>}</span><ChevronRight size={14} aria-hidden="true" className="shrink-0 text-slate-400"/></Link></li>)}
-       </ul>
-      </div>}
+      {editing?<label className="mt-2 flex items-center gap-2 text-xs text-slate-600">Daily count <input type="number" min={0} max={100} step={1} value={draft[id]} onChange={e=>setDraft(v=>({...v,[id]:Math.max(0,Math.min(100,Math.trunc(Number(e.target.value)||0)))}))} className="w-20 rounded-md border bg-white px-2 py-1"/></label>:<button type="button" ref={el=>{practiceRefs.current[id]=el}} onClick={()=>beginPractice(id)} className="mt-2 flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 text-left text-xs font-bold text-slate-700 focus-visible:outline-2 focus-visible:outline-indigo-600">Practice {label}<ChevronRight size={16} aria-hidden="true"/></button>}
      </div>)}</div>
      {editing&&<div className="mt-4 flex gap-2"><button type="button" disabled={saving} onClick={()=>setEditing(false)} className="flex-1 rounded-xl border p-3 text-xs font-bold">Cancel</button><button type="button" disabled={saving} onClick={()=>void save()} className="flex-1 rounded-xl bg-indigo-600 p-3 text-xs font-black text-white disabled:opacity-50">{saving?"Saving…":"Save goals"}</button></div>}
      {routine.message&&<p className="mt-3 text-xs text-amber-700">{routine.message}</p>}{routine.status!=="synced"&&<button type="button" onClick={routine.refresh} className="mt-2 text-xs font-bold text-indigo-700">Retry sync</button>}
      <p className="mt-3 text-xs text-slate-500">Actual completed activities only. No timers or manual check marks. Your separate ten-pass Study goal stays unchanged.</p>
-    </div>
+    </div>}
    </div>
   </div>}
  </section>
