@@ -65,12 +65,15 @@ test("Home hides unknown, pending or wrong-day streak; normal no-goal verified z
 test("pending marker scoped to exact account/day, survives re-entry, only verified count clears it",()=>{
  const lib=read("src/lib/activityReads.ts"),start=lib.indexOf("export const STUDY_STREAK_CONFIRMED"),end=lib.indexOf("type StruggleRow",start);
  const code=ts.transpileModule(lib.slice(start,end),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
- let day="2026-12-31",storage=new Map(),events=[],invalidations=0;
- const deps={exports:{},sgActivityDay:()=>day,localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},window:{dispatchEvent:e=>events.push(e)},CustomEvent:class{constructor(type,opts){this.type=type;this.detail=opts.detail}},invalidateStreak:()=>invalidations++};
+ let day="2026-12-31",storage=new Map(),events=[],invalidations=0,injectAfterRead=false;
+ const deps={exports:{},sgActivityDay:()=>day,localStorage:{getItem:k=>{const prior=storage.get(k);if(injectAfterRead){storage.set(k,"1");injectAfterRead=false;}return prior;},setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},window:{dispatchEvent:e=>events.push(e)},CustomEvent:class{constructor(type,opts){this.type=type;this.detail=opts.detail}},invalidateStreak:()=>invalidations++};
  new Function(...Object.keys(deps),code)(...Object.values(deps));const {isStudyStreakPending,signalPendingStudyStreak,signalConfirmedStudyStreak}=deps.exports;
  signalPendingStudyStreak("A",day);assert.equal(isStudyStreakPending("A"),true);assert.equal(isStudyStreakPending("B"),false);assert.equal(storage.size,1);
- signalConfirmedStudyStreak("A",day,0);assert.equal(isStudyStreakPending("A"),true);
- signalConfirmedStudyStreak("A",day,5);assert.equal(isStudyStreakPending("A"),false);assert.equal(storage.size,0);assert.equal(invalidations,1);assert.equal(events.at(-1).detail.count,5);
+ assert.equal(signalConfirmedStudyStreak("A",day,0),false);assert.equal(isStudyStreakPending("A"),true);
+ assert.equal(signalConfirmedStudyStreak("A",day,4),false);assert.equal(isStudyStreakPending("A"),true);
+ signalConfirmedStudyStreak("A",day,5,true);assert.equal(isStudyStreakPending("A"),false);assert.equal(storage.size,0);assert.equal(invalidations,1);assert.equal(events.at(-1).detail.count,5);
+ // A second tab may write the marker between the generic publisher’s read and publication. Generic publication never removes markers.
+ injectAfterRead=true;assert.equal(signalConfirmedStudyStreak("A",day,4),true);assert.equal(isStudyStreakPending("A"),true);assert.equal(signalConfirmedStudyStreak("A",day,5,true),true);
  signalPendingStudyStreak("A",day);day="2027-01-01";assert.equal(isStudyStreakPending("A"),false);assert.equal(isStudyStreakPending("A","2026-12-31"),false);
 });
 
@@ -79,13 +82,13 @@ test("Home recovers pending milestone after recap dismissal, validates credited 
  const start=dash.indexOf("  useEffect(() => {",dash.indexOf("// Recover durable queued reviews"));
  const end=dash.indexOf("\n  useEffect",start+10);assert.ok(start>=0&&end>start);
  const code=ts.transpileModule(dash.slice(start,end),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
- function fixture({pending=true,queued=1,credited="2026-12-31"}={}){
+ function fixture({pending=true,queued=1,credited="2026-12-31",markDuringReconcile=false}={}){
   const day="2026-12-31";let calls=0,flushes=0,profileReads=0,events=[],timers=new Map(),i=0,cleanup,accountRef={current:"A"};
   const deps={useEffect:fn=>{cleanup=fn()},user:{id:"A"},active:true,dashboardAccountRef:accountRef,navigator:{onLine:true},
    readReviewQueue:()=>Array(queued).fill({}),isStudyStreakPending:()=>pending,flushReviewQueue:async()=>{flushes++;queued=0;return {remaining:0,flushed:1}},
-   invalidateStreak:()=>{},invalidateBadges:()=>{},singaporeDay:()=>day,reconcileStreakCached:async()=>{calls++;return 4},confirmedStudyStreakRef:{current:null},
+   invalidateStreak:()=>{},invalidateBadges:()=>{},singaporeDay:()=>day,reconcileStreakCached:async()=>{calls++;if(markDuringReconcile)pending=true;return 4},confirmedStudyStreakRef:{current:null},
    supabase:{from:()=>({select:()=>({eq:()=>({abortSignal:()=>({maybeSingle:async()=>{profileReads++;return {data:{streak_count:5,last_review_date:credited},error:null}}})})})})},
-   signalConfirmedStudyStreak:(userId,d,count)=>{events.push({userId,day:d,count});pending=false},
+   signalConfirmedStudyStreak:(userId,d,count,todayCredited)=>{if(pending&&!todayCredited)return false;events.push({userId,day:d,count});pending=false;return true},
    setTimeout:fn=>{timers.set(++i,fn);return i},clearTimeout:n=>timers.delete(n),window:{addEventListener(){},removeEventListener(){}},document:{addEventListener(){},removeEventListener(){}},STUDY_STREAK_PENDING:"pending"};
   new Function(...Object.keys(deps),code)(...Object.values(deps));
   return {timers,events,stats:()=>({calls,flushes,profileReads}),close:()=>cleanup(),advance:()=>{const [id,fn]=timers.entries().next().value;timers.delete(id);fn()},credit:()=>{credited=day}};
@@ -95,4 +98,22 @@ test("Home recovers pending milestone after recap dismissal, validates credited 
  f.credit();f.advance();await drain();assert.deepEqual(f.events,[{userId:"A",day:"2026-12-31",count:5}]);assert.equal(f.timers.size,0);f.close();
  const g=fixture({pending:false,queued:0});await drain();assert.deepEqual(g.stats(),{calls:0,flushes:0,profileReads:0});assert.equal(g.timers.size,0);g.close();
  const h=fixture({credited:"2026-12-30"});await drain();h.close();assert.equal(h.timers.size,0);
+ const race=fixture({pending:false,queued:1,credited:"2026-12-30",markDuringReconcile:true});await drain();assert.equal(race.stats().profileReads,1);assert.equal(race.events.length,0);assert.equal(race.timers.size,1);race.credit();race.advance();await drain();assert.deepEqual(race.events,[{userId:"A",day:"2026-12-31",count:5}]);race.close();
+});
+
+test("manual Home Check Streak cannot erase a goal marker created during reconciliation",async()=>{
+ const dash=read("src/components/Dashboard.tsx"),start=dash.indexOf("  const syncStreak = async () => {"),end=dash.indexOf("  // Hydrate once auth",start);
+ assert.ok(start>=0&&end>start);
+ const code=ts.transpileModule(dash.slice(start,end),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+ function fixture(credited){
+  let pending=false,profileReads=0,signals=[],status=[],messages=[],dataChanges=0;
+  const day="2026-12-31";
+  const deps={user:{id:"A"},streakSyncing:false,setStreakSyncing:()=>{},setStreakSyncResult:v=>messages.push(v),flushReviewQueue:async()=>({remaining:0,flushed:0}),invalidateStreak:()=>{},invalidateBadges:()=>{},dashboardAccountRef:{current:"A"},singaporeDay:()=>day,isStudyStreakPending:()=>pending,confirmedStudyStreakRef:{current:null},
+   reconcileStreakCached:async()=>{pending=true;return 4},
+   supabase:{from:()=>({select:()=>({eq:()=>({abortSignal:()=>({maybeSingle:async()=>{profileReads++;return {data:{streak_count:5,last_review_date:credited},error:null}}})})})})},
+   data:{streak:3},signalConfirmedStudyStreak:(userId,d,count,proof)=>{if(pending&&!proof)return false;signals.push({count,proof});pending=false;return true},setStreakStatus:v=>status.push(v),setData:()=>dataChanges++,_dashboardCache:new Map(),saveDashboardCache:()=>{}};
+  return {run:new Function(...Object.keys(deps),code+";return syncStreak")(...Object.values(deps)),read:()=>({pending,profileReads,signals,status,messages,dataChanges})};
+ }
+ const old=fixture("2026-12-30");await old.run();assert.equal(old.read().pending,true);assert.equal(old.read().profileReads,1);assert.equal(old.read().signals.length,0);assert.equal(old.read().dataChanges,0);assert.equal(old.read().messages.at(-1).failed,true);
+ const verified=fixture("2026-12-31");await verified.run();assert.equal(verified.read().pending,false);assert.deepEqual(verified.read().signals,[{count:5,proof:true}]);assert.equal(verified.read().dataChanges,1);
 });

@@ -996,7 +996,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
             if (profileConfirmedToday && confirmedStreakDayRef.current !== todaySg) {
               confirmedStreakDayRef.current=todaySg;
               setConfirmedGoal({ userId: user.id, day: todaySg, count: p.streak_count });
-              signalConfirmedStudyStreak(user.id,todaySg,p.streak_count);
+              signalConfirmedStudyStreak(user.id,todaySg,p.streak_count,true);
             }
             maxComboRef.current = Math.max(maxComboRef.current, p.max_streak || 0);
             // Repair verified missed days using saved review events. The SQL migration
@@ -1463,7 +1463,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     // Goal-met is the natural celebratory moment for a streak/mastery badge check —
     // see also Dashboard.tsx's on-load check, which catches badges (mastery, JLPT,
     // friends) that don't require hitting today's goal at all.
-    signalConfirmedStudyStreak(user.id, requestDay, newStreak);
+    signalConfirmedStudyStreak(user.id, requestDay, newStreak,true);
     void checkBadgesCached(user.id,true).then(()=>{
       if(studyAccountRef.current!==user.id||!activeRef.current)return;
       const keys=takeAwardedBadges(user.id);

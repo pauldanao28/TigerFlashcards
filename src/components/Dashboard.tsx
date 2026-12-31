@@ -476,21 +476,25 @@ export default function Dashboard() {
         }
         const day=singaporeDay();
         const priorEvent=confirmedStudyStreakRef.current;
-        const requiresToday=isStudyStreakPending(userId,day);
         let count=await reconcileStreakCached(userId,true);
-        if(requiresToday){
+        if (!current()||day!==singaporeDay()) return;
+        let todayCredited=false;
+        // The marker may have been created while reconciliation was in flight.
+        if(isStudyStreakPending(userId,day)){
           // Reconciliation can return yesterday’s valid streak before today’s ten
           // reviews are recorded. Verify today’s actual credited date before
           // clearing the pending badge or presenting a number.
           const {data,error}=await supabase.from("profiles").select("streak_count,last_review_date").eq("id",userId).abortSignal(AbortSignal.timeout(10000)).maybeSingle();
           if(error||!data||data.last_review_date!==day||!Number.isInteger(data.streak_count)||data.streak_count<1)return;
-          count=data.streak_count;
+          count=data.streak_count;todayCredited=true;
         }
         if (!current()||day!==singaporeDay()) return;
         if (confirmedStudyStreakRef.current!==priorEvent){needsReconciliation=false;return;}
         if (!Number.isInteger(count)||count<0) return;
-        needsReconciliation=false;
-        signalConfirmedStudyStreak(userId,day,count);
+        // The publisher rechecks the marker synchronously too; an unverified
+        // generic count cannot erase a later milestone even at this boundary.
+        if(isStudyStreakPending(userId,day)&&!todayCredited)return;
+        if(signalConfirmedStudyStreak(userId,day,count,todayCredited))needsReconciliation=false;
       } catch(error) { if(current())console.warn("Home study recovery pending:",error); }
       finally {
         running=false;
@@ -645,20 +649,27 @@ export default function Dashboard() {
         return;
       }
       const day=singaporeDay();
-      const pendingToday=isStudyStreakPending(user.id,day);
+      const priorEvent=confirmedStudyStreakRef.current;
       let reconciled=await reconcileStreakCached(user.id,true);
       if(dashboardAccountRef.current!==user.id||day!==singaporeDay())return;
-      if(pendingToday){
+      let todayCredited=false;
+      if(isStudyStreakPending(user.id,day)){
         const {data:verified,error}=await supabase.from("profiles").select("streak_count,last_review_date").eq("id",user.id).abortSignal(AbortSignal.timeout(10000)).maybeSingle();
         if(dashboardAccountRef.current!==user.id||day!==singaporeDay())return;
         if(error||!verified||verified.last_review_date!==day||!Number.isInteger(verified.streak_count)||verified.streak_count<1){setStreakSyncResult({message:"Today’s streak is not ready yet. Check again later.",failed:true});return;}
-        reconciled=verified.streak_count;
+        reconciled=verified.streak_count;todayCredited=true;
       }
       if (typeof reconciled !== "number" || !Number.isFinite(reconciled) || reconciled < 0) {
         throw new Error("Invalid streak response");
       }
+      const latest=confirmedStudyStreakRef.current;
+      if(latest!==priorEvent&&latest?.userId===user.id&&latest.day===day&&!isStudyStreakPending(user.id,day)){
+        setStreakSyncResult({message:`Streak verified: ${latest.count} day${latest.count===1?"":"s"}.`,failed:false});return;
+      }
       const previous = data?.streak ?? 0;
-      signalConfirmedStudyStreak(user.id,day,reconciled);
+      if((isStudyStreakPending(user.id,day)&&!todayCredited)||!signalConfirmedStudyStreak(user.id,day,reconciled,todayCredited)){
+        setStreakSyncResult({message:"Today’s streak is not ready yet. Check again later.",failed:true});return;
+      }
       setStreakStatus({userId:user.id,day,status:"ready"});
       setData(current => {
         if (!current) return current;

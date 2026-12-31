@@ -19,12 +19,18 @@ export function signalPendingStudyStreak(userId:string,day:string){
   if(typeof window!=="undefined")window.dispatchEvent(new CustomEvent(STUDY_STREAK_PENDING,{detail:{userId,day}}));
 }
 export type ConfirmedStudyStreak={userId:string;day:string;count:number};
-export function signalConfirmedStudyStreak(userId:string,day:string,count:number){
-  if(day!==sgActivityDay()||!Number.isInteger(count)||count<0||(count===0&&isStudyStreakPending(userId,day)))return;
-  pendingStreakDays.delete(userId);
-  try{localStorage.removeItem(pendingStreakKey(userId,day));}catch{}
+// A generic reconciliation can return a valid prior-day count. It must never
+// clear a newly pending today marker without explicit same-day credit evidence.
+export function signalConfirmedStudyStreak(userId:string,day:string,count:number,todayCredited=false):boolean {
+  if(day!==sgActivityDay()||!Number.isInteger(count)||count<0||(todayCredited&&count<1))return false;
+  if(isStudyStreakPending(userId,day)&&!todayCredited)return false;
+  if(todayCredited){
+    pendingStreakDays.delete(userId);
+    try{localStorage.removeItem(pendingStreakKey(userId,day));}catch{}
+  }
   invalidateStreak(userId);
   if(typeof window!=="undefined")window.dispatchEvent(new CustomEvent<ConfirmedStudyStreak>(STUDY_STREAK_CONFIRMED,{detail:{userId,day,count}}));
+  return true;
 }
 type StruggleRow={card_id:string;fail_count:number;reflex_fail_count:number|null};
 export type DailyStruggleDetail={card_id:string;fail_count:number;reflex_fail_count:number;japanese:string;reading:string;english:string;jlpt_level:string|null;partOfSpeech:string|null};
