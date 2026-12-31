@@ -600,7 +600,7 @@ export default function Dashboard() {
     return <LoadingScreen />;
   }
 
-  const { streak, max_streak, daily_count, mastered_today, still_learning } = data;
+  const { streak, max_streak, daily_count, mastered_today } = data;
   const name = profileName ?? data.name;
   const h = new Date().getHours();
   const greeting = h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
@@ -817,8 +817,8 @@ export default function Dashboard() {
               <p className="text-[9px] font-black uppercase tracking-widest text-slate-500 mt-0.5">Mastered</p>
             </div>
             <div>
-              <p className="text-xl font-black text-slate-800 tabular-nums">{still_learning}</p>
-              <p className="text-[9px] font-black uppercase tracking-widest text-slate-500 mt-0.5">Not Yet Mastered</p>
+              <p className="text-xl font-black text-slate-800 tabular-nums">{Math.max(0, REVIEW_TARGET - daily_count)}</p>
+              <p className="text-[9px] font-black uppercase tracking-widest text-slate-500 mt-0.5">Reviews Remaining</p>
             </div>
           </div>
           <DailyJapaneseRoutine embedded reviewsToday={daily_count} reviewGoal={REVIEW_TARGET} />
