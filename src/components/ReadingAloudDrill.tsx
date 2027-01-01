@@ -1,11 +1,12 @@
 "use client";
 import {countDay} from "@/lib/routineCountModel";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BookOpen, Check, RotateCcw, X } from "lucide-react";
 import CustomSelect from "@/components/CustomSelect";
 import ReadAloudShadowing from "@/components/ReadAloudShadowing";
-import {createShadowModeGate} from "@/lib/shadowingSession";
+import {createShadowModeGate,createShadowSpeech,shadowingSentences} from "@/lib/shadowingSession";
+import {speakSentence,stopSentence} from "@/lib/tts";
 import { authedFetch } from "@/lib/authedFetch";
 import { useAppAlert } from "@/context/AlertContext";
 import { READ_LEVELS, parseReadAloudPassage, READ_ALOUD_SHELF_CAP, readAloudPassageKey, type SavedReadAloud } from "@/lib/readAloudSession";
@@ -31,6 +32,15 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const [shelfMessage,setShelfMessage]=useState("");
   const pending=useRef<AbortController|null>(null);
   const alive=useRef(true),closing=useRef(false),localOps=useRef(new Set<Promise<boolean>>());
+  // Own speech above the exclusive child mode: the launcher tap starts audio
+  // synchronously, and child mount/StrictMode effect replay cannot cancel it.
+  const [shadowSpeechState,setShadowSpeechState]=useState<"idle"|"playing"|"unavailable">("idle");
+  const [shadowSpeech]=useState(()=>createShadowSpeech({speak:speakSentence,stop:stopSentence},state=>{if(alive.current)setShadowSpeechState(state);}));
+  const shadowSpeechOwner=useRef<string|null>(null);
+  function stopShadowSpeech(expected?:string){
+    if(shadowSpeechOwner.current===null||(expected!==undefined&&shadowSpeechOwner.current!==expected))return;
+    shadowSpeechOwner.current=null;shadowSpeech.stop();
+  }
   const [level,setLevel]=useState("N4"),[minutes,setMinutes]=useState(2),[target,setTarget]=useState(5),[topic,setTopic]=useState("");
   const [generating,setGenerating]=useState(false),[error,setError]=useState(""),[showMeaning,setShowMeaning]=useState(false);
   const [generatedRecovery,setGeneratedRecovery]=useState<{id:string;practice:Practice}|null>(null);
@@ -52,8 +62,8 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const activeEpoch=activeId?view.state.passages[activeId]?.epoch:null;
   const identity=activeId&&activeEpoch?JSON.stringify([userId,activeId,activeEpoch]):null;
   const shadowActive=!!(ready&&session?.understood&&identity&&shadowIdentity===identity);
-  useEffect(()=>{
-    if(shadowIdentity&&!shadowActive&&shadowGate.leave(shadowIdentity)){restoreLauncher.current=true;setShadowIdentity(null);}
+  useLayoutEffect(()=>{
+    if(shadowIdentity&&!shadowActive&&shadowGate.leave(shadowIdentity)){stopShadowSpeech(shadowIdentity);restoreLauncher.current=true;setShadowIdentity(null);}
   },[shadowIdentity,shadowActive,shadowGate]);
   useEffect(()=>{
     if(!shadowActive&&restoreLauncher.current){
@@ -64,6 +74,11 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   },[shadowActive]);
   useEffect(()=>{setShowMeaning(false);setTopic("");if(session){setLevel(session.level);setMinutes(session.minutes);setTarget(session.target);}},[activeId]);
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;pending.current?.abort();pending.current=null;}},[]);
+  useLayoutEffect(()=>{
+    const hidden=()=>{if(document.visibilityState!=="visible"&&shadowSpeechOwner.current!==null)shadowSpeech.stop();};
+    document.addEventListener("visibilitychange",hidden);
+    return()=>{alive.current=false;document.removeEventListener("visibilitychange",hidden);stopShadowSpeech();};
+  },[]);
   useEffect(()=>{if(!view.ready&&pending.current){pending.current.abort();pending.current=null;setGenerating(false);}},[view.ready]);
   const current=()=>sync.latest.current.state;
 
@@ -187,13 +202,18 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     if(!identity||!normalCurrent()||!ready||!session?.understood||session.completed>=session.target||pending.current||generating||closing.current||localOps.current.size||resolving||generatedRecovery)return;
     const latest=sync.latest.current,p=observe(latest.state);
     if(!latest.ready||latest.blocked||latest.status==="review"||!p||!p.understood||p.completed>=p.target||JSON.stringify([userId,p.id,p.epoch])!==identity)return;
-    if(!shadowGate.enter(identity))return;
+    if(latest.state.passages[p.id]?.passage.text!==session.passage.text||!shadowGate.enter(identity))return;
     normalScrollTop.current=normalScrollRef.current?.scrollTop??0;
+    shadowSpeechOwner.current=identity;
+    const first=shadowingSentences(session.passage.text)[0];
+    // iOS only permits speechSynthesis.speak during the original user gesture.
+    // Never defer this to an effect, promise, or voiceschanged callback.
+    if(first)shadowSpeech.replay(first,1);
     setShadowIdentity(identity);
   }
   function exitShadowing(expected:string){
     if(!shadowGate.allowsShadow(expected,modeVersion)||!shadowGate.leave(expected))return;
-    restoreLauncher.current=true;setShadowIdentity(null);
+    stopShadowSpeech(expected);restoreLauncher.current=true;setShadowIdentity(null);
   }
   const finished=!!session&&session.completed>=session.target;
   const learning=!!session&&(!session.understood||showMeaning);
@@ -204,7 +224,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   const overlapIds=conflictIntent?.kind==="import"?legacyOverlapIds(view.state,conflictIntent.state):[];
   // Exclusive mode: underlying normal controls are not present in the DOM,
   // so keyboard or pointer input cannot reach them during a shadowing pass.
-  if(shadowActive&&session&&identity)return <ReadAloudShadowing key={identity} userId={userId} identity={identity} session={session} enabled={ready} isCurrent={()=>shadowCurrent(identity)} onComplete={()=>completeShadowPass(identity)} onExit={()=>exitShadowing(identity)}/>;
+  if(shadowActive&&session&&identity)return <ReadAloudShadowing key={identity} userId={userId} identity={identity} session={session} speech={shadowSpeech} speechState={shadowSpeechState} enabled={ready} isCurrent={()=>shadowCurrent(identity)} onComplete={()=>completeShadowPass(identity)} onExit={()=>exitShadowing(identity)}/>;
   return <div ref={normalScrollRef} className="fixed inset-0 z-[250] overflow-y-auto bg-slate-50">
     <div className="mx-auto max-w-xl px-5 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(4rem,env(safe-area-inset-bottom))]">
       <header className="flex items-center justify-between">
