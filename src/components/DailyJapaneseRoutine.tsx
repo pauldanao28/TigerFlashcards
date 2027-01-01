@@ -178,7 +178,7 @@ export default function DailyJapaneseRoutine({embedded=false}:{reviewsToday?:num
       </ul>
      </div>
     </div>:<div className="min-h-0 overflow-y-auto px-5 pb-8">
-     <div className="mt-3 flex items-center justify-between gap-2"><span className="text-xs text-slate-500">Counts reset at Singapore midnight.</span>{!editing&&<button type="button" onClick={()=>{setDraft(routine.targets);setActiveSkill(null);setEditing(true)}} className="rounded-lg border border-indigo-200 px-3 py-1.5 text-xs font-bold text-indigo-700">Adjust goals</button>}</div>
+     <div className="mt-3 flex items-center justify-between gap-2"><span className="text-xs text-slate-500">Activity counts reset daily.</span>{!editing&&<button type="button" onClick={()=>{setDraft(routine.targets);setActiveSkill(null);setEditing(true)}} className="rounded-lg border border-indigo-200 px-3 py-1.5 text-xs font-bold text-indigo-700">Adjust goals</button>}</div>
      <div className="mt-3 space-y-3">{ACTIVITIES.map(({id,label,Icon})=><div key={id} className="rounded-xl border border-slate-100 bg-slate-50 p-3">
       <div className="flex items-center gap-2"><Icon size={16} className="text-indigo-600"/><span className="flex-1 text-sm font-bold text-slate-800">{label}</span><span className="text-xs font-bold tabular-nums text-slate-700">{routine.targets[id]?routine.counts[id]+"/"+routine.targets[id]:"Goal off"}</span></div>
       <div className="mt-2">{bar(id)}</div>{routine.pending[id]>0&&<p className="mt-1 text-xs text-amber-700">{routine.pending[id]} completed locally · awaiting validation</p>}
