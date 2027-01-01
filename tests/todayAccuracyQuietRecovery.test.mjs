@@ -84,17 +84,20 @@ test("accuracy queue scope, unknown storage, and same-session persistence failur
 function mockAccuracyEvents(){
   let queued="empty",refreshes=0,clears=0,timers=[],cancelled=false;
   const acct={current:"a"},active={current:true},navigator={onLine:true};
-  const start=dashboard.indexOf("    let accuracyGeneration ="),end=dashboard.indexOf("    window.addEventListener(COUNT_SOURCE_UPDATED",start);
+  const start=dashboard.indexOf("    let accuracyGeneration ="),end=dashboard.indexOf("    const markStreakLoadError",start);
   const body=dashboard.slice(start,end)
     .replace("let accuracyRefreshTimer: ReturnType<typeof setTimeout> | undefined;","let accuracyRefreshTimer;")
+    .replace("let accuracyAuthSubscription: {unsubscribe:()=>void} | undefined;","let accuracyAuthSubscription;")
+    .replace("let accuracyDayTimer: ReturnType<typeof setTimeout> | undefined;","let accuracyDayTimer;")
     .replace("(event: Event)","(event)").replace("(event as CustomEvent<{account:string}>)","event")
     .replace("(event: StorageEvent)","(event)");
   let authCallback;
-  const names="cancelled user day dashboardActiveRef dashboardAccountRef todayAccuracyQueueState setTodayAccuracy setLoadAttempt setTimeout clearTimeout navigator studyGoalDay noteTodayReviewPersistenceFailure document supabase".split(" ");
+  const names="cancelled user day dashboardActiveRef dashboardAccountRef todayAccuracyQueueState setTodayAccuracy setLoadAttempt setTimeout clearTimeout navigator studyGoalDay noteTodayReviewPersistenceFailure document supabase studyGoalBounds window COUNT_SOURCE_UPDATED".split(" ");
   const instance=new Function(...names,body+"; return {onAccuracyStorage,onCountSource,onAccuracyOffline,onAccuracyOnline,clearAccuracyRefresh};")(
     cancelled,{id:"a"},"2027-01-01",active,acct,()=>queued,()=>clears++,()=>refreshes++,
     fn=>{const t={fn,cancelled:false};timers.push(t);return t},t=>t.cancelled=true,navigator,()=> "2027-01-01",()=>{},
-    {visibilityState:"visible"},{auth:{onAuthStateChange:f=>{authCallback=f;return {data:{subscription:{}}}}}});
+    {visibilityState:"visible",addEventListener(){},removeEventListener(){}},{auth:{onAuthStateChange:f=>{authCallback=f;return {data:{subscription:{unsubscribe(){}}}}}}},()=>({end:new Date(Date.now()+86400000).toISOString()}),{addEventListener(){},removeEventListener(){}},"count");
+  timers.shift(); // initialization day timer; below exercise coalesced refresh only
   return {instance,acct,active,navigator,get refreshes(){return refreshes},get clears(){return clears},setQueue:v=>{queued=v},timers,advance(){const t=timers.shift();if(t&&!t.cancelled)t.fn()},auth:(event,session)=>authCallback(event,session)};
 }
 test("actual Home storage burst coalesces refresh and fences queue at fire",()=>{
