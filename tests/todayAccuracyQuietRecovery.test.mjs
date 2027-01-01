@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import {canReadTodayAccuracy,verifiedTodayAccuracy} from "../src/lib/todayAccuracy.ts";
+import {canReadTodayAccuracy,verifiedTodayAccuracy,todayAccuracyQueueState,noteTodayReviewPersistenceFailure,hasTodayReviewPersistenceFailure} from "../src/lib/todayAccuracy.ts";
 const ok=a=>({data:a.map(passed=>({passed})),count:a.length,error:null});
 test("daily accuracy uses only complete confirmed event rows; zero is real",()=>{
   assert.equal(verifiedTodayAccuracy(3,ok([true,false,true])),67);
@@ -18,8 +18,10 @@ const study=fs.readFileSync(new URL("../src/components/StudyView.tsx",import.met
 test("Home reads optional exact own daily cohort after core paint and only for current scope",()=>{
   const load=dashboard.slice(dashboard.indexOf("setData(fresh);"),dashboard.indexOf("// A freshly observed profile"));
   assert.match(load,/accuracyGeneration===accuracyAtStart/);
-  assert.match(load,/dashboardAccountRef.current===user.id/);
-  assert.match(load,/!readReviewQueue\(user.id\).length/);
+  assert.match(load,/accuracyScopeCurrent\(\)/);
+  assert.match(dashboard,/dashboardActiveRef.current && dashboardAccountRef.current === user.id/);
+  assert.match(load,/queueState\(\)==="empty"/);
+  assert.match(load,/!hasTodayReviewPersistenceFailure\(user.id,today\)/);
   assert.match(load,/studyGoalBounds\(today\)/);
   assert.match(load,/\.select\("passed",\{count:"exact"\}\)\.eq\("user_id",user.id\)\.gte\("reviewed_at",start\)\.lt\("reviewed_at",end\)\.limit\(fresh.daily_count\)/);
   assert.match(load,/AbortSignal.timeout\(5000\)/);
@@ -55,11 +57,53 @@ test("actual recovery effect avoids empty/offline and stale route/account retrie
   const stale=mockRecovery();await stale.settle();stale.studyAccountRef.current="b";await stale.advance();assert.equal(stale.calls,1);stale.cleanup();
 });
 test("history keeps scoped cache, bounded retry and truthful neutral fallback",()=>{
-  assert.match(study,/!view\?\.fresh&&!readReviewQueue\(scope.account\).length&&historyAttempts<2/);
+  assert.match(study,/!view\?\.fresh&&todayAccuracyQueueState\(scope.account\)==="empty"&&historyAttempts<2/);
+  assert.match(study,/if\(current\(\)&&historyReadAllowed\(scope.account\)&&todayAccuracyQueueState\(scope.account\)==="empty"\)void refresh\(true\)/);
   assert.match(study,/historyAttempts===1\?2000:8000/);
   assert.match(study,/cancelled=true;clearHistoryRetry\(\)/);
   assert.match(study,/Last available reviews/);
   assert.match(study,/aria-label="Recent reviews not available">—/);
   assert.doesNotMatch(study,/Retry history|Sync pending|awaiting server verification/);
   assert.match(study,/Review not saved/);
+});
+test("accuracy queue scope, unknown storage, and same-session persistence failure isolate account/day",()=>{
+  assert.equal(todayAccuracyQueueState("a",key=>{assert.equal(key,"flashkado_review_event_queue_a");return null}),"empty");
+  assert.equal(todayAccuracyQueueState("a",()=>"[]"),"empty");
+  assert.equal(todayAccuracyQueueState("a",()=>"[{}]"),"pending");
+  assert.equal(todayAccuracyQueueState("a",()=>"{"),"unknown");
+  assert.equal(todayAccuracyQueueState("a",()=>"null"),"unknown");
+  assert.equal(todayAccuracyQueueState("a",()=>{throw Error("storage unavailable")}),"unknown");
+  assert.equal(todayAccuracyQueueState("",()=>null),"unknown");
+  noteTodayReviewPersistenceFailure("failure-a","2027-01-01");
+  assert.equal(hasTodayReviewPersistenceFailure("failure-a","2027-01-01"),true);
+  assert.equal(hasTodayReviewPersistenceFailure("failure-b","2027-01-01"),false);
+  assert.equal(hasTodayReviewPersistenceFailure("failure-a","2027-01-02"),false);
+  assert.match(study,/if \(!reviewSaved\) noteTodayReviewPersistenceFailure\(user.id,studyGoalDay\(\)\)/);
+  assert.match(dashboard,/Based on confirmed reviews today/);
+});
+function mockAccuracyEvents(){
+  let queued="empty",refreshes=0,clears=0,timers=[],cancelled=false;
+  const acct={current:"a"},active={current:true},navigator={onLine:true};
+  const start=dashboard.indexOf("    let accuracyGeneration ="),end=dashboard.indexOf("    window.addEventListener(COUNT_SOURCE_UPDATED",start);
+  const body=dashboard.slice(start,end)
+    .replace("let accuracyRefreshTimer: ReturnType<typeof setTimeout> | undefined;","let accuracyRefreshTimer;")
+    .replace("(event: Event)","(event)").replace("(event as CustomEvent<{account:string}>)","event")
+    .replace("(event: StorageEvent)","(event)");
+  let authCallback;
+  const names="cancelled user day dashboardActiveRef dashboardAccountRef todayAccuracyQueueState setTodayAccuracy setLoadAttempt setTimeout clearTimeout navigator studyGoalDay noteTodayReviewPersistenceFailure document supabase".split(" ");
+  const instance=new Function(...names,body+"; return {onAccuracyStorage,onCountSource,onAccuracyOffline,onAccuracyOnline,clearAccuracyRefresh};")(
+    cancelled,{id:"a"},"2027-01-01",active,acct,()=>queued,()=>clears++,()=>refreshes++,
+    fn=>{const t={fn,cancelled:false};timers.push(t);return t},t=>t.cancelled=true,navigator,()=> "2027-01-01",()=>{},
+    {visibilityState:"visible"},{auth:{onAuthStateChange:f=>{authCallback=f;return {data:{subscription:{}}}}}});
+  return {instance,acct,active,navigator,get refreshes(){return refreshes},get clears(){return clears},setQueue:v=>{queued=v},timers,advance(){const t=timers.shift();if(t&&!t.cancelled)t.fn()},auth:(event,session)=>authCallback(event,session)};
+}
+test("actual Home storage burst coalesces refresh and fences queue at fire",()=>{
+  const m=mockAccuracyEvents(),event={key:"flashkado_review_event_queue_a"};
+  m.instance.onAccuracyStorage(event);m.instance.onAccuracyStorage(event);m.instance.onAccuracyStorage(event);
+  assert.equal(m.timers.length,1);m.advance();assert.equal(m.refreshes,1);
+  m.instance.onAccuracyStorage(event);m.setQueue("pending");m.advance();assert.equal(m.refreshes,1);
+  m.setQueue("empty");m.instance.onCountSource({detail:{account:"a"}});m.instance.onAccuracyStorage(event);m.advance();assert.equal(m.refreshes,2);
+  m.instance.onAccuracyStorage({key:"flashkado_review_event_queue_b"});assert.equal(m.timers.length,0);
+  m.instance.onAccuracyStorage(event);m.active.current=false;m.advance();assert.equal(m.refreshes,2);
+  m.active.current=true;m.instance.onAccuracyStorage(event);m.auth("SIGNED_OUT",null);m.advance();assert.equal(m.refreshes,2);
 });

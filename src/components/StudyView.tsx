@@ -46,6 +46,7 @@ import {readWeakIds,signalWeakWordsMutation,WEAK_WORDS_UPDATED,reconcileStreakCa
 import {createMutationCoalescer,sgActivityDay} from "@/lib/activityReadCache";
 import { createStudyScoreFence, type StudyScorePayload } from "@/lib/studyScoreFence";
 import { enqueueReview, flushReviewQueue, readReviewQueue } from "@/lib/offlineReviewQueue";
+import { noteTodayReviewPersistenceFailure, todayAccuracyQueueState } from "@/lib/todayAccuracy";
 import { useIsMiniViewport } from "@/lib/useMiniViewport";
 import { motion, AnimatePresence } from "framer-motion";
 import { Plus, History, Star, X, Menu, Zap, ExternalLink, Filter, Volume2, WifiOff, Check, ChartNoAxesColumn } from "lucide-react";
@@ -402,23 +403,23 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       historyRunning=true;
       const view=await cache.read(scope,signal=>withStudyReadTimeout(signal,10000,inner=>settleBeforeAbort((async()=>{
         const {data:session,error:sessionError}=await supabase.auth.getSession();
-        if(sessionError||inner.aborted||!historyReadAllowed(scope.account))throw Error("Recent review session changed");
+        if(sessionError||inner.aborted||!current()||!historyReadAllowed(scope.account))throw Error("Recent review session changed");
         const token=scopedReadToken(session.session,scope.account);
-        const client=createScopedReadClient(async()=>{if(inner.aborted||!historyReadAllowed(scope.account))throw Error("Recent review session changed");return token;});
+        const client=createScopedReadClient(async()=>{if(inner.aborted||!current()||!historyReadAllowed(scope.account))throw Error("Recent review session changed");return token;});
         // Original account and exact card/direction, never an anonymous read.
         const {data,error}=await client.from("study_review_events")
           .select("id,client_event_id,reviewed_at,passed").eq("user_id",scope.account).eq("card_id",scope.cardId)
           .eq("direction",scope.direction).order("reviewed_at",{ascending:false}).order("id",{ascending:false}).limit(10).abortSignal(inner);
         if(error||!data)throw Error("Recent review history unavailable");
         return data;
-      })(),inner)),()=>historyReadAllowed(scope.account),force);
+      })(),inner)),()=>current()&&historyReadAllowed(scope.account),force);
       historyRunning=false;
       if(view)publish(view);
       // Only two bounded background retries for unavailable history. No
       // polling a successful read, and no extra fetch while a write is queued.
-      if(current()&&historyReadAllowed(scope.account)&&!view?.fresh&&!readReviewQueue(scope.account).length&&historyAttempts<2){
+      if(current()&&historyReadAllowed(scope.account)&&!view?.fresh&&todayAccuracyQueueState(scope.account)==="empty"&&historyAttempts<2){
         const delay=++historyAttempts===1?2000:8000;
-        historyRetry=setTimeout(()=>{historyRetry=undefined;if(current()&&historyReadAllowed(scope.account))void refresh(true);},delay);
+        historyRetry=setTimeout(()=>{historyRetry=undefined;if(current()&&historyReadAllowed(scope.account)&&todayAccuracyQueueState(scope.account)==="empty")void refresh(true);},delay);
       }
     };
     const ambient=()=>{if(!historyReadAllowed(scope.account))return;const t=Date.now();if(t-lastAmbient<1000)return;lastAmbient=t;historyAttempts=0;void refresh(true);};
@@ -1605,6 +1606,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       // any network request, then send with an event UUID and original timestamp.
       // Failed writes survive PWA restarts and are retried on reconnect/focus.
       const reviewSaved = enqueueReview(user.id, currentCard.id, mode, isPass);
+      if (!reviewSaved) noteTodayReviewPersistenceFailure(user.id,studyGoalDay());
       if (!reviewSaved && !reviewStorageWarningShownRef.current) {
         reviewStorageWarningShownRef.current = true;
         showAlert("Review could not be saved. Free some space in your browser and keep this tab open.", { title: "Review not saved" });
