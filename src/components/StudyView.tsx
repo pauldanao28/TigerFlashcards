@@ -46,6 +46,7 @@ import {readWeakIds,signalWeakWordsMutation,WEAK_WORDS_UPDATED,reconcileStreakCa
 import {createMutationCoalescer,sgActivityDay} from "@/lib/activityReadCache";
 import { createStudyScoreFence, type StudyScorePayload } from "@/lib/studyScoreFence";
 import { enqueueReview, flushReviewQueue, readReviewQueue } from "@/lib/offlineReviewQueue";
+import { noteTodayReviewPersistenceFailure, todayAccuracyQueueState } from "@/lib/todayAccuracy";
 import { useIsMiniViewport } from "@/lib/useMiniViewport";
 import { motion, AnimatePresence } from "framer-motion";
 import { Plus, History, Star, X, Menu, Zap, ExternalLink, Filter, Volume2, WifiOff, Check, ChartNoAxesColumn } from "lucide-react";
@@ -291,6 +292,8 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   // immediately instead of only after the first failed request.
   const [isOnline, setIsOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [progressSaveDelayed, setProgressSaveDelayed] = useState(false);
+  const hasQueuedWrites=pendingSyncCount>0;
   const reviewStorageWarningShownRef = useRef(false);
 
   const cached = user ? getStudyCache(user.id) : null;
@@ -379,11 +382,14 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
   useEffect(()=>{
     const scope=historyScopeRef.current,cache=recentReviewCache.current;
     if(!scope||!active){setRecentCardReviews(null);return;}
-    let cancelled=false,lastAmbient=0;
-    const current=()=>!cancelled&&historyScopeCurrent(scope);
+    let cancelled=false,lastAmbient=0,historyAttempts=0,historyRunning=false;
+    let historyRetry:ReturnType<typeof setTimeout>|undefined;
+    const clearHistoryRetry=()=>{if(historyRetry!==undefined){clearTimeout(historyRetry);historyRetry=undefined;}};
+    const current=()=>!cancelled&&activeRef.current&&historyScopeCurrent(scope);
     const publish=(view:ReturnType<typeof cache.peek>)=>{if(current())setRecentCardReviews(view?{...scope,...view}:null);};
     const refresh=async(force=false)=>{
-      if(!current())return;
+      if(!current()||historyRunning)return;
+      clearHistoryRetry();
       // Old boolean-only values are display-only; never merge them with IDs.
       let legacy:boolean[]|undefined;
       try{
@@ -394,23 +400,31 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       cache.observeQueued(scope.account,readReviewQueue(scope.account).filter(v=>v?.cardId===scope.cardId&&v?.direction===scope.direction));
       publish(cache.peek(scope,legacy));
       if(!historyReadAllowed(scope.account)){cache.suspend();publish(cache.peek(scope,legacy));return;}
+      historyRunning=true;
       const view=await cache.read(scope,signal=>withStudyReadTimeout(signal,10000,inner=>settleBeforeAbort((async()=>{
         const {data:session,error:sessionError}=await supabase.auth.getSession();
-        if(sessionError||inner.aborted||!historyReadAllowed(scope.account))throw Error("Recent review session changed");
+        if(sessionError||inner.aborted||!current()||!historyReadAllowed(scope.account))throw Error("Recent review session changed");
         const token=scopedReadToken(session.session,scope.account);
-        const client=createScopedReadClient(async()=>{if(inner.aborted||!historyReadAllowed(scope.account))throw Error("Recent review session changed");return token;});
+        const client=createScopedReadClient(async()=>{if(inner.aborted||!current()||!historyReadAllowed(scope.account))throw Error("Recent review session changed");return token;});
         // Original account and exact card/direction, never an anonymous read.
         const {data,error}=await client.from("study_review_events")
           .select("id,client_event_id,reviewed_at,passed").eq("user_id",scope.account).eq("card_id",scope.cardId)
           .eq("direction",scope.direction).order("reviewed_at",{ascending:false}).order("id",{ascending:false}).limit(10).abortSignal(inner);
         if(error||!data)throw Error("Recent review history unavailable");
         return data;
-      })(),inner)),()=>historyReadAllowed(scope.account),force);
+      })(),inner)),()=>current()&&historyReadAllowed(scope.account),force);
+      historyRunning=false;
       if(view)publish(view);
+      // Only two bounded background retries for unavailable history. No
+      // polling a successful read, and no extra fetch while a write is queued.
+      if(current()&&historyReadAllowed(scope.account)&&!view?.fresh&&todayAccuracyQueueState(scope.account)==="empty"&&historyAttempts<2){
+        const delay=++historyAttempts===1?2000:8000;
+        historyRetry=setTimeout(()=>{historyRetry=undefined;if(current()&&historyReadAllowed(scope.account)&&todayAccuracyQueueState(scope.account)==="empty")void refresh(true);},delay);
+      }
     };
-    const ambient=()=>{if(!historyReadAllowed(scope.account))return;const t=Date.now();if(t-lastAmbient<1000)return;lastAmbient=t;void refresh(true);};
-    const visibility=()=>{if(document.visibilityState!=="visible"){cache.suspend();publish(cache.peek(scope));return;}ambient();};
-    const offline=()=>{cache.suspend();publish(cache.peek(scope));};
+    const ambient=()=>{if(!historyReadAllowed(scope.account))return;const t=Date.now();if(t-lastAmbient<1000)return;lastAmbient=t;historyAttempts=0;void refresh(true);};
+    const visibility=()=>{if(document.visibilityState!=="visible"){clearHistoryRetry();cache.suspend();publish(cache.peek(scope));return;}ambient();};
+    const offline=()=>{clearHistoryRetry();cache.suspend();publish(cache.peek(scope));};
     const storage=(event:StorageEvent)=>{
       if(event.key==="flashkado_review_event_queue_"+scope.account&&current()){
         // Capture a same-owner immutable queue change; a stale empty response
@@ -423,7 +437,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     void refresh(manual);
     window.addEventListener("focus",ambient);window.addEventListener("online",ambient);window.addEventListener("offline",offline);
     window.addEventListener("storage",storage);document.addEventListener("visibilitychange",visibility);
-    return()=>{cancelled=true;window.removeEventListener("focus",ambient);window.removeEventListener("online",ambient);window.removeEventListener("offline",offline);
+    return()=>{cancelled=true;clearHistoryRetry();window.removeEventListener("focus",ambient);window.removeEventListener("online",ambient);window.removeEventListener("offline",offline);
       window.removeEventListener("storage",storage);document.removeEventListener("visibilitychange",visibility);};
   },[user?.id,currentCard?.id,currentReviewDirection,recentReviewVersion,active,renderedDeckOwner]);
   useEffect(()=>{if(!active)recentReviewCache.current.suspend();},[active]);
@@ -1122,45 +1136,57 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
     return()=>{cancelled=true;burst.cancel();window.removeEventListener("focus",fetchIds);window.removeEventListener("online",fetchIds);window.removeEventListener(WEAK_WORDS_UPDATED,onMutation);document.removeEventListener("visibilitychange",fetchIds);};
   },[user?.id,active,struggleDay]);
 
-  // Keeps isOnline in sync with the browser's own connectivity signal, and seeds
-  // pendingSyncCount from whatever's already queued (e.g. from a previous offline
-  // session that was closed before it could sync).
+  // Keep durable review/score retries quiet, bounded, and confined to the
+  // existing outboxes. Never re-grade a card or change its saved identity.
   useEffect(() => {
-    if (!user) return;
-    setPendingSyncCount(readScoreQueue(user.id).length + readReviewQueue(user.id).length);
-
+    if (!user || !active) return;
+    const userId=user.id;
+    let cancelled=false, flushing=false, attempts=0;
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    const current=()=>!cancelled&&activeRef.current&&studyAccountRef.current===userId;
+    const queued=()=>readScoreQueue(userId).length+readReviewQueue(userId).length;
+    const clear=()=>{if(timer!==undefined){clearTimeout(timer);timer=undefined;}};
+    const allowed=()=>current()&&navigator.onLine&&document.visibilityState==="visible";
+    setPendingSyncCount(queued());setProgressSaveDelayed(false);setIsOnline(navigator.onLine);
     const runFlush = async () => {
-      recentReviewCache.current.observeQueued(user.id,readReviewQueue(user.id));
-      const [scores, reviews] = await Promise.all([
-        flushScoreQueue(user.id,()=>scoreMountedRef.current&&studyAccountRef.current===user.id),
-        flushReviewQueue(user.id),
-      ]);
-      if(reviews.flushed>0)markRetentionDirty(user.id);
-      if(scores.flushed>0){invalidateBadges(user.id);
-        invalidateDeckForAccount(user.id);
-        if(activeRef.current&&studyAccountRef.current===user.id)refreshDeckRef.current();
+      if(!allowed()||flushing)return;
+      clear();
+      if(!queued()){setPendingSyncCount(0);setProgressSaveDelayed(false);return;}
+      flushing=true;attempts++;
+      try {
+        recentReviewCache.current.observeQueued(userId,readReviewQueue(userId));
+        const [scores, reviews] = await Promise.all([
+          flushScoreQueue(userId,()=>scoreMountedRef.current&&studyAccountRef.current===userId),
+          flushReviewQueue(userId),
+        ]);
+        if(reviews.flushed>0)markRetentionDirty(userId);
+        if(scores.flushed>0){invalidateBadges(userId);
+          invalidateDeckForAccount(userId);
+          if(activeRef.current&&studyAccountRef.current===userId)refreshDeckRef.current();
+        }
+        if(current())refreshGoalLocal(userId);
+      } catch(error){console.warn("Study progress recovery deferred:",error);}
+      finally {
+        flushing=false;
+        if(current()){
+          const remaining=queued();
+          setPendingSyncCount(remaining);
+          setProgressSaveDelayed(remaining>0&&attempts>=3);
+          if(remaining&&allowed()&&attempts<3)timer=setTimeout(()=>{timer=undefined;void runFlush();},attempts===1?5000:15000);
+        }
       }
-      if(studyAccountRef.current!==user.id)return;
-      setPendingSyncCount(scores.remaining + reviews.remaining);
-      refreshGoalLocal(user.id);
     };
-    const handleOnline = () => { setIsOnline(true); runFlush(); };
-    const handleOffline = () => setIsOnline(false);
-    window.addEventListener("online", handleOnline);
-    window.addEventListener("offline", handleOffline);
-    // Coming back to a backgrounded/reopened PWA is the common "was I offline while
-    // this was closed?" moment, same reasoning as the service worker's own
-    // visibilitychange update check — the 'online' event alone only fires on an
-    // actual connectivity transition, not on reopening after one already happened.
-    const handleVisible = () => { if (document.visibilityState === "visible" && navigator.onLine) runFlush(); };
-    document.addEventListener("visibilitychange", handleVisible);
-    if (navigator.onLine) runFlush();
-    return () => {
-      window.removeEventListener("online", handleOnline);
-      window.removeEventListener("offline", handleOffline);
-      document.removeEventListener("visibilitychange", handleVisible);
-    };
-  }, [user?.id,markRetentionDirty,refreshGoalLocal]);
+    const wake=()=>{if(!allowed()||flushing)return;clear();attempts=0;void runFlush();};
+    const handleOnline=()=>{setIsOnline(true);wake();};
+    const handleOffline=()=>{setIsOnline(false);clear();};
+    const handleVisible=()=>{if(document.visibilityState==="visible")wake();else clear();};
+    window.addEventListener("online",handleOnline);window.addEventListener("offline",handleOffline);
+    window.addEventListener("focus",wake);document.addEventListener("visibilitychange",handleVisible);
+    void runFlush();
+    return()=>{cancelled=true;clear();window.removeEventListener("online",handleOnline);
+      window.removeEventListener("offline",handleOffline);window.removeEventListener("focus",wake);
+      document.removeEventListener("visibilitychange",handleVisible);};
+  }, [user?.id,active,hasQueuedWrites,markRetentionDirty,refreshGoalLocal]);
 
   // --- 4. Card Fetching (Triggers when Deck is ready) ---
   function invalidateDeckForAccount(userId:string){
@@ -1580,6 +1606,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
       // any network request, then send with an event UUID and original timestamp.
       // Failed writes survive PWA restarts and are retried on reconnect/focus.
       const reviewSaved = enqueueReview(user.id, currentCard.id, mode, isPass);
+      if (!reviewSaved) noteTodayReviewPersistenceFailure(user.id,studyGoalDay());
       if (!reviewSaved && !reviewStorageWarningShownRef.current) {
         reviewStorageWarningShownRef.current = true;
         showAlert("Review could not be saved. Free some space in your browser and keep this tab open.", { title: "Review not saved" });
@@ -3028,13 +3055,14 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
               </div>
             )}
             </div>
+            {isOnline&&hasQueuedWrites&&progressSaveDelayed&&<p role="status" className="text-[10px] text-amber-700 text-right">Progress not saved online yet. Keep the app open.</p>}
             {/* Connection status only; weak-word actions live under Quick Actions/Cards. */}
           {!isOnline && (
             <div className="flex w-full items-center justify-end gap-1.5 min-w-0 pointer-events-auto">
               {!isOnline && (
                 <div className="inline-flex items-center gap-1 whitespace-nowrap text-[9px] font-black text-slate-500 uppercase">
                   <WifiOff size={11} className="shrink-0" />
-                  Offline{pendingSyncCount > 0 ? ` · ${pendingSyncCount}` : ""}
+                  Offline
                 </div>
               )}
             </div>
@@ -3164,10 +3192,11 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                 </button>
               </div>
             )}
+            {isOnline&&hasQueuedWrites&&progressSaveDelayed&&<span role="status" className="text-[10px] text-amber-700">Progress not saved online yet. Keep the app open.</span>}
             {!isOnline && (
               <div className="flex items-center gap-1 pr-1 text-[10px] font-black text-slate-400 uppercase tracking-widest">
                 <WifiOff size={11} />
-                Offline{pendingSyncCount > 0 ? ` · ${pendingSyncCount}` : ""}
+                Offline
               </div>
             )}
           </div>
@@ -3306,7 +3335,7 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                     </motion.span>
                     /{DAILY_GOAL}
                   </p>
-                  {(!usableGoal?.verified||usableGoal.pending||!isOnline)&&<span className="text-[9px] text-slate-500">{usableGoal?.pending?"Sync pending":!isOnline?"Offline":"Checking…"}</span>}
+                  {!isOnline&&<span className="text-[9px] text-slate-500">Offline</span>}
                 </div>
               ) : (
                 /* --- MINIMALIST STATUS --- */
@@ -3341,18 +3370,16 @@ export default function StudyView({ compact = false }: { compact?: boolean } = {
                     historyScopeRef.current.cardId === currentCard.id && historyScopeRef.current.direction === currentReviewDirection && (
                     recentCardReviews !== null && recentCardReviews.account === user.id && recentCardReviews.cardId === currentCard.id &&
                     recentCardReviews.direction === currentReviewDirection ? (
-                    <button type="button" className="inline-flex items-center gap-1" onClick={()=>setRecentReviewVersion(v=>v+1)}
-                      aria-label={`Refresh recent reviews. ${recentCardReviews.fresh?"Last confirmed":"Known"} ${recentCardReviews.results.length} reviews, oldest to newest: ${recentCardReviews.results.map(p => p ? "correct" : "incorrect").join(", ") || "none"}${recentCardReviews.pending?". Local reviews awaiting server verification.":""}`}
-                      title={`${recentCardReviews.fresh?"Last 10 confirmed reviews":"Known recent reviews"}${recentCardReviews.pending?" · awaiting server verification":""} · green correct, red incorrect · tap to refresh`}>
+                    <button type="button" className={`inline-flex items-center gap-1 ${recentCardReviews.fresh?"":"opacity-60"}`} onClick={()=>setRecentReviewVersion(v=>v+1)}
+                      aria-label={`Recent reviews. ${recentCardReviews.fresh?"Last":"Last available"} ${recentCardReviews.results.length} reviews, oldest to newest: ${recentCardReviews.results.map(p => p ? "correct" : "incorrect").join(", ") || "none"}`}
+                      title={`${recentCardReviews.fresh?"Last 10 reviews":"Last available reviews"} · green correct, red incorrect`}>
                       {Array.from({ length: 10 }, (_, i) => {
                         const result = recentCardReviews.results[i];
                         return <span key={i} aria-hidden="true"
                           className={`h-1.5 w-1.5 sm:h-2 sm:w-2 shrink-0 rounded-full ${result === undefined ? "bg-slate-200" : result ? "bg-emerald-500" : "bg-rose-500"}`} />;
                       })}
-                      {!recentCardReviews.fresh && <span className="text-[9px] text-slate-500">{recentCardReviews.pending?"Pending":"Known"}</span>}
                     </button>
-                    ) : <button type="button" className="text-[10px] font-bold text-indigo-600" onClick={()=>setRecentReviewVersion(v=>v+1)}
-                      aria-label="Refresh recent review history" title="Recent review history not yet available; tap to retry">Retry history</button>
+                    ) : <span className="text-[10px] text-slate-400" aria-label="Recent reviews not available">—</span>
                   )}
                   {!!currentCard.reflex_attempts && (
                     <span className="font-black text-amber-500 whitespace-nowrap">
