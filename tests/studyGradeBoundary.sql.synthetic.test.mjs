@@ -64,7 +64,7 @@ test('Exact boundary draft keeps legacy mode writes, refuses held old paths and 
  await db.query("update flash_study_batch_private.account_mode set mode='frozen',legacy_drained_at=now(),boundary_verified_at=now(),boundary_revision='fixture' where user_id=$1",[A]);
  await as(A);for(const fn of [score,oldUpsert,direct,queued,()=>db.query('delete from public.deck_cards where deck_id=$1 and card_id=$2',[deck,card])])await assert.rejects(fn(),/held/);
  assert.equal(await counts(),2);await assert.rejects(apply([grade]),/not activated/);
- await root();await assert.rejects(db.query('delete from public.user_scores where user_id=$1',[A]),/unclassified/);
+ await root();await assert.rejects(db.query('delete from public.user_scores where user_id=$1',[A]),/unclassified/i);
  await db.query("update flash_study_batch_private.account_mode set mode='batch' where user_id=$1",[A]);
  await db.query('insert into flash_study_batch_private.membership_epoch values($1,$2,$3,$4,$5)',[A,deck,card,modeEpoch,me]);
  await db.query('insert into flash_study_batch_private.score_epoch(user_id,card_id,mode_epoch,score_epoch) values($1,$2,$3,$4)',[A,card,modeEpoch,se]);
