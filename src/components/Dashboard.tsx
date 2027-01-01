@@ -7,6 +7,10 @@ import { useAuth } from "@/context/AuthContext";
 import { supabase } from "@/lib/supabase";
 import {reconcileStreakCached,peekReconciledStreak,checkBadgesCached,takeAwardedBadges,invalidateStreak,invalidateBadges,STUDY_STREAK_CONFIRMED,STUDY_STREAK_PENDING,isStudyStreakPending,signalConfirmedStudyStreak,type ConfirmedStudyStreak} from "@/lib/activityReads";
 import { flushReviewQueue, readReviewQueue } from "@/lib/offlineReviewQueue";
+import { COUNT_SOURCE_UPDATED } from "@/lib/routineCountClient";
+import { studyGoalDay, studyGoalBounds } from "@/lib/dailyStudyGoal";
+import { canReadTodayAccuracy, verifiedTodayAccuracy } from "@/lib/todayAccuracy";
+import { settleBeforeAbort } from "@/lib/cardsCriticalRead";
 import Link from "next/link";
 import { jlptLevel, JLPT_VOCAB_INCREMENT } from "@/lib/scoring";
 import { FILTERABLE_PARTS_OF_SPEECH } from "@/lib/textNormalize";
@@ -338,6 +342,7 @@ export default function Dashboard() {
   const streakUnavailable = !streakPending && streakStatus?.userId === user?.id && streakStatus?.day === streakDay && streakStatus.status === "error";
   const [loadFailed, setLoadFailed] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [todayAccuracy, setTodayAccuracy] = useState<{ userId: string; day: string; reviewed: number; percent: number } | null>(null);
   const [doneTodayQuizzes, setDoneTodayQuizzes] = useState({ reading: false, listening: false, grammar: false });
   const [isSocialOpen, setIsSocialOpen] = useState(false);
   const [isStreakShareOpen, setIsStreakShareOpen] = useState(false);
@@ -514,6 +519,41 @@ export default function Dashboard() {
     let cancelled = false;
     const controller = new AbortController();
     const day=singaporeDay();
+    // Accuracy is deliberately excluded from the seven-day display cache. It
+    // belongs only to this fresh Home load, account and daily review cohort.
+    setTodayAccuracy(null);
+    let accuracyGeneration = 0;
+    let pendingAccuracyReviews = readReviewQueue(user.id).length > 0;
+    const invalidateAccuracy = () => { accuracyGeneration++; setTodayAccuracy(null); };
+    const onCountSource = (event: Event) => {
+      if ((event as CustomEvent<{account:string}>).detail?.account !== user.id) return;
+      const pending = readReviewQueue(user.id).length > 0;
+      if (pending || pendingAccuracyReviews) invalidateAccuracy();
+      // After recovery finishes, confirm the authoritative denominator again.
+      if (pendingAccuracyReviews && !pending) setLoadAttempt(n => n + 1);
+      pendingAccuracyReviews = pending;
+    };
+    const onAccuracyStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === `flashkado_review_event_queue_${user.id}`) {
+        invalidateAccuracy();
+        onCountSource(new CustomEvent(COUNT_SOURCE_UPDATED, {detail:{account:user.id}}));
+      }
+    };
+    const onAccuracyOffline = () => invalidateAccuracy();
+    const onAccuracyOnline = () => { invalidateAccuracy(); if(navigator.onLine) setLoadAttempt(n => n + 1); };
+    const onAccuracyVisibility = () => {
+      if (document.visibilityState === "visible" && (day !== studyGoalDay())) onAccuracyOnline();
+    };
+    const {data:{subscription:accuracyAuthSubscription}}=supabase.auth.onAuthStateChange((event,session)=>{
+      if(event==="SIGNED_OUT"||event==="PASSWORD_RECOVERY"||session?.user.id!==user.id) invalidateAccuracy();
+    });
+    window.addEventListener(COUNT_SOURCE_UPDATED,onCountSource);
+    window.addEventListener("storage",onAccuracyStorage);
+    window.addEventListener("offline",onAccuracyOffline);
+    window.addEventListener("online",onAccuracyOnline);
+    document.addEventListener("visibilitychange",onAccuracyVisibility);
+    // Invalidate at the server-day boundary even if Home stays open overnight.
+    const accuracyDayTimer = setTimeout(onAccuracyOnline, Math.max(1, Date.parse(studyGoalBounds(day).end) - Date.now()));
     const markStreakLoadError=()=>{
       if(cancelled||dashboardAccountRef.current!==user.id||day!==singaporeDay())return;
       const confirmed=confirmedStudyStreakRef.current;
@@ -524,6 +564,7 @@ export default function Dashboard() {
     setLoadFailed(false);
     const load = async () => {
       const today = new Date().toLocaleDateString("en-CA");
+      const accuracyAtStart = accuracyGeneration;
 
       // Everything Dashboard needs (profile fields, today's counters, deck-wide
       // JLPT/part-of-speech mastery stats, vocab/grammar score + their N-level
@@ -591,6 +632,19 @@ export default function Dashboard() {
       saveDashboardCache(user.id, fresh);
       rememberProfileName(user.id, fresh.name);
       setData(fresh);
+      // One optional, bounded, own-account read of actual boolean review events.
+      // The legacy counter and immutable events are not written atomically;
+      // mismatched or pending counts must never be turned into a percentage.
+      const accuracyCurrent=()=>!cancelled&&!controller.signal.aborted&&dashboardAccountRef.current===user.id&&accuracyGeneration===accuracyAtStart&&today===studyGoalDay()&&today===new Date().toLocaleDateString("en-CA")&&navigator.onLine&&!readReviewQueue(user.id).length;
+      if (fresh.deck_size > 0 && canReadTodayAccuracy(fresh.daily_count, today, studyGoalDay(), accuracyCurrent())) {
+        const {start,end}=studyGoalBounds(today);
+        const signal=AbortSignal.timeout(5000);
+        void settleBeforeAbort(supabase.from("study_review_events").select("passed",{count:"exact"}).eq("user_id",user.id).gte("reviewed_at",start).lt("reviewed_at",end).limit(fresh.daily_count).abortSignal(signal),signal).then(result=>{
+          if (!accuracyCurrent() || signal.aborted) return;
+          const percent=verifiedTodayAccuracy(fresh.daily_count,result);
+          if (percent!==null) setTodayAccuracy({userId:user.id,day:today,reviewed:fresh.daily_count,percent});
+        }).catch(()=>{/* Accuracy remains unavailable; Home is already ready. */});
+      }
       if(day===singaporeDay())setStreakStatus(streakMismatch&&!useConfirmed?null:{userId:user.id,day,status:useConfirmed||typeof streakResult.data==="number"?"ready":"error"});
       // A freshly observed profile can reveal another device changed the streak.
       // Never paint an older cached reconciliation over it; recheck off the load path.
@@ -620,7 +674,7 @@ export default function Dashboard() {
       } catch(error){if(!cancelled)console.error("Error checking badges:",error);}
     };
     void load().catch(err => { clearTimeout(timeout); if (!cancelled) { console.error("[dashboard load]", err); setLoadFailed(true);markStreakLoadError(); } });
-    return () => { cancelled = true; clearTimeout(timeout); controller.abort(); };
+    return () => { cancelled = true; clearTimeout(timeout); clearTimeout(accuracyDayTimer); controller.abort(); accuracyAuthSubscription.unsubscribe(); setTodayAccuracy(null); window.removeEventListener(COUNT_SOURCE_UPDATED,onCountSource); window.removeEventListener("storage",onAccuracyStorage); window.removeEventListener("offline",onAccuracyOffline); window.removeEventListener("online",onAccuracyOnline); document.removeEventListener("visibilitychange",onAccuracyVisibility); };
     // Depend on user.id (a stable primitive), not the user object — Supabase's
     // onAuthStateChange emits a new object reference on every event (token refresh,
     // tab focus, etc.) even for the same session, which was re-triggering this whole
@@ -722,6 +776,7 @@ export default function Dashboard() {
   }
 
   const { streak, max_streak, daily_count, mastered_today } = data;
+  const accuracyPercent = active && todayAccuracy && todayAccuracy.userId === user?.id && todayAccuracy.day === studyGoalDay() && todayAccuracy.day === new Date().toLocaleDateString("en-CA") && todayAccuracy.reviewed === daily_count && !readReviewQueue(todayAccuracy.userId).length ? todayAccuracy.percent : null;
   const name = profileName ?? data.name;
   const h = new Date().getHours();
   const greeting = h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
@@ -938,8 +993,8 @@ export default function Dashboard() {
               <p className="text-[9px] font-black uppercase tracking-widest text-slate-500 mt-0.5">Mastered</p>
             </div>
             <div>
-              <p className="text-xl font-black text-slate-800 tabular-nums">{Math.max(0, REVIEW_TARGET - daily_count)}</p>
-              <p className="text-[9px] font-black uppercase tracking-widest text-slate-500 mt-0.5">Reviews Remaining</p>
+              <p className="text-xl font-black text-slate-800 tabular-nums">{accuracyPercent === null ? "—" : `${accuracyPercent}%`}</p>
+              <p className="text-[9px] font-black uppercase tracking-widest text-slate-500 mt-0.5">Accuracy</p>
             </div>
           </div>
           <DailyJapaneseRoutine embedded reviewsToday={daily_count} reviewGoal={REVIEW_TARGET} />
