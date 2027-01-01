@@ -84,7 +84,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
     const tombstone=state.tombstones[id]??null;
     if(tombstone&&!await showConfirm("This passage was previously removed. Save it to your shelf again?",{confirmLabel:"Save again"}))return;
     if(await mutate({kind:"save",id,epoch:p.epoch,label:topic||p.label,observedTombstone:tombstone,practice:p})){
-      setShelfMessage("Added to your shelf on this device.");
+      setShelfMessage("Added to your shelf.");
     }
   }
   async function resumeSaved(entry:SavedReadAloud){
@@ -208,7 +208,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
   return <div ref={normalScrollRef} className="fixed inset-0 z-[250] overflow-y-auto bg-slate-50">
     <div className="mx-auto max-w-xl px-5 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(4rem,env(safe-area-inset-bottom))]">
       <header className="flex items-center justify-between">
-        <div><p className="text-xs font-black text-indigo-600">音読練習</p><h2 className="text-2xl font-black text-slate-900">Read Aloud</h2></div>
+        <div><p className="text-xs font-black text-indigo-600">音読練習</p><h2 className="text-2xl font-black text-slate-900">Read Aloud &amp; Shadowing</h2></div>
         <button ref={closeRef} type="button" onClick={()=>void close()} disabled={generating} aria-label="Close reading drill" className="rounded-xl border bg-white p-3 disabled:opacity-50"><X size={20}/></button>
       </header>
       {(!view.ready||view.status==="error"||view.status==="offline"||view.status==="review")&&<div className="mt-3 flex items-center justify-between gap-2 rounded-xl border bg-white px-3 py-2 text-xs">
@@ -245,7 +245,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
         </button>}
       </div>
       {showShelf && <section className="mt-3 space-y-2 rounded-2xl border bg-white p-4" aria-label="Saved Read Aloud passages">
-        <p className="text-xs text-slate-500">Saved for your account. Resume without generating again.</p>
+        <p className="text-xs text-slate-500">Resume saved passages without generating again.</p>
         {!shelf ? <p role="alert" className="text-sm text-amber-700">Saved passages cannot be read. Existing storage has not been replaced.</p> :
           shelf.entries.length === 0 ? <p className="text-sm text-slate-500">No saved passages yet. Save a passage you want to practise again.</p> :
           shelf.entries.map(entry => <div key={readAloudPassageKey(entry.session)} className="flex items-center gap-2 rounded-xl border p-3">
@@ -259,7 +259,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
       </section>}
       {shelfMessage && <p role="status" className="mt-2 text-xs text-slate-600">{shelfMessage}</p>}
       {!session ? <section className="mt-7 space-y-4 rounded-2xl border bg-white p-5">
-        <p className="text-sm text-slate-600">Understand one everyday Japanese passage, then read the whole passage aloud several times. No microphone needed.</p>
+        <p className="text-sm text-slate-600">Understand one everyday Japanese passage, then read it aloud or practise Shadowing by listening and repeating sentence by sentence. No microphone needed.</p>
         <fieldset disabled={generating||!ready} className="space-y-4 disabled:opacity-70">
           <CustomSelect label="Difficulty" value={level} onChange={setLevel} options={READ_LEVELS.map(value => ({value, label: value}))}/>
           <CustomSelect label="Approximate passage length" value={String(minutes)} onChange={value => setMinutes(Number(value))} options={durations}/>
@@ -299,7 +299,7 @@ export default function ReadingAloudDrill({ userId, onClose }: { userId: string;
           <button type="button" onClick={() => setShowMeaning(v => !v)} className="w-full rounded-xl border p-3 text-sm font-bold text-indigo-700"><BookOpen size={16} className="inline mr-2"/>{showMeaning ? "Hide study notes" : "Review meaning and vocabulary"}</button>
         </section>}
         <button type="button" disabled={!ready} onClick={newPassage} className="w-full rounded-xl border bg-white p-3 text-sm font-bold text-slate-700"><RotateCcw size={16} className="inline mr-2"/>New passage</button>
-        <p className="text-xs text-slate-500">Your active passage and manual count are saved locally first, then synced to your account. Save to shelf to revisit it after starting another.</p>
+        <p className="text-xs text-slate-500">Save to shelf to revisit this passage after starting another.</p>
       </div>}
 
       {error && <p role="alert" className="mt-4 text-sm text-rose-700">{error}</p>}
