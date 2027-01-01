@@ -7,17 +7,16 @@ import {useAppAlert} from "@/context/AlertContext";
 import {useWordMining} from "@/hooks/useWordMining";
 import {useWordLookup} from "@/hooks/useWordLookup";
 import {queuePendingWords} from "@/lib/pendingWords";
-import {speakSentence,stopSentence,getJapaneseVoiceAvailability,watchJapaneseVoiceAvailability,type JapaneseVoiceAvailability} from "@/lib/tts";
-import {createShadowCursor,advanceShadowCursor,settleShadowPass,restartShadowPass,setShadowLookup,shadowingSentences,createShadowSpeech,shadowFocusTarget,type ShadowCursor} from "@/lib/shadowingSession";
+import {getJapaneseVoiceAvailability,watchJapaneseVoiceAvailability,type JapaneseVoiceAvailability} from "@/lib/tts";
+import {createShadowCursor,advanceShadowCursor,settleShadowPass,restartShadowPass,setShadowLookup,shadowingSentences,shadowFocusTarget,type createShadowSpeech,type ShadowCursor} from "@/lib/shadowingSession";
 import type {ReadAloudSession} from "@/lib/readAloudSession";
 
 const primary="rounded-2xl bg-indigo-600 px-4 py-3 text-sm font-black text-white disabled:opacity-40";
-export default function ReadAloudShadowing({userId,identity,session,enabled,isCurrent,onComplete,onExit}:{userId:string;identity:string;session:ReadAloudSession;enabled:boolean;isCurrent:()=>boolean;onComplete:()=>Promise<boolean>;onExit:()=>void}){
+export default function ReadAloudShadowing({userId,identity,session,speech,speechState,enabled,isCurrent,onComplete,onExit}:{userId:string;identity:string;session:ReadAloudSession;speech:ReturnType<typeof createShadowSpeech>;speechState:"idle"|"playing"|"unavailable";enabled:boolean;isCurrent:()=>boolean;onComplete:()=>Promise<boolean>;onExit:()=>void}){
   const sentences=useMemo(()=>shadowingSentences(session.passage.text),[session.passage.text]);
   const [cursor,setCursor]=useState(()=>createShadowCursor(sentences.length));
   const cursorRef=useRef(cursor);
   const [rate,setRate]=useState<1|0.75>(1);
-  const [speechState,setSpeechState]=useState<"idle"|"playing"|"unavailable">("idle");
   const [voiceAvailability,setVoiceAvailability]=useState<JapaneseVoiceAvailability>("unknown");
   const [statusReady,setStatusReady]=useState(false);
   const [statusError,setStatusError]=useState(false);
@@ -33,7 +32,6 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
   const {showAlert}=useAppAlert();
   const mining=useWordMining(userId);
   const {lookup,openLookup,setEditWord,closeLookup}=useWordLookup(userId,true);
-  const speech=useMemo(()=>createShadowSpeech({speak:speakSentence,stop:stopSentence},state=>{if(alive.current)setSpeechState(state);}),[]);
   const live=(scope=identity,gen=generation.current)=>alive.current&&scopeRef.current===scope&&generation.current===gen&&enabledRef.current&&currentRef.current();
   const commit=(next:ShadowCursor)=>{cursorRef.current=next;setCursor(next);};
   useEffect(()=>{
@@ -42,14 +40,14 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
     // extraction, direct deck add or sentence-by-sentence status fetch.
     setStatusReady(false);setStatusError(false);
     void mining.loadWordStatus(session.passage.text,{strict:true,isCurrent:()=>live(scope,gen)}).then(()=>{if(live(scope,gen))setStatusReady(true);}).catch(()=>{if(live(scope,gen))setStatusError(true);});
-    const hidden=()=>{if(document.visibilityState!=="visible")speech.stop();};
-    document.addEventListener("visibilitychange",hidden);
-    return()=>{alive.current=false;generation.current++;document.removeEventListener("visibilitychange",hidden);speech.stop();};
+    // Parent owns stop on exit, invalidation and unmount; do not interrupt
+    // the gesture-started first sentence when React replays mount effects.
+    return()=>{alive.current=false;generation.current++;};
   // The parent keys this component by account, passage ID and epoch.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[identity,userId,session.passage.text]);
   useEffect(()=>watchJapaneseVoiceAvailability(setVoiceAvailability),[]);
-  useEffect(()=>{if(!enabled){speech.stop();closeLookup();commit(setShadowLookup(cursorRef.current,false));}},[enabled]);
+  useEffect(()=>{if(!enabled){closeLookup();commit(setShadowLookup(cursorRef.current,false));}},[enabled]);
   const lookupOpen=!!lookup;
   function focusables(scope:HTMLElement|null):HTMLElement[]{
     if(!scope)return [];
@@ -84,16 +82,25 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
     document.addEventListener("keydown",onKey);
     return()=>document.removeEventListener("keydown",onKey);
   },[lookupOpen,enabled,cursor.phase]);
-  function replay(){
-    const current=cursorRef.current;if(!live()||current.lookup||current.phase!=="ready"||!sentences[current.index])return;
+  function playCurrentSentence(){
+    const current=cursorRef.current;if(!live()||current.lookup||current.phase!=="ready"||session.completed>=session.target||!sentences[current.index])return;
     setVoiceAvailability(getJapaneseVoiceAvailability());
     speech.replay(sentences[current.index],rate);
   }
+  function replay(){playCurrentSentence();}
+  function nextPass(){
+    if(!live()||addingRef.current||cursorRef.current.phase!=="complete")return;
+    if(session.completed>=session.target){onExit();return;}
+    const restarted=restartShadowPass(cursorRef.current);
+    commit(restarted);playCurrentSentence();
+  }
   async function next(expectedIndex:number){
-    if(!live()||addingRef.current)return;
+    if(!live()||addingRef.current||session.completed>=session.target)return;
     const current=cursorRef.current,next=advanceShadowCursor(current,expectedIndex);
     if(next===current)return;
-    speech.stop();setMessage("");commit(next);
+    setMessage("");commit(next);
+    if(next.phase==="ready"){playCurrentSentence();return;}
+    speech.stop();
     if(next.phase==="finishing"){
       const scope=identity,gen=generation.current;
       let success=false;
@@ -109,8 +116,17 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
     openLookup(word,reading,e);
   }
   function dismissLookup(){
+    if(!live()||!cursorRef.current.lookup)return;
     speech.stop();closeLookup();commit(setShadowLookup(cursorRef.current,false));
     // Remain at exactly the same sentence; playback requires explicit Replay.
+  }
+  function leaveShadowing(){
+    if(!live()||cursorRef.current.phase==="finishing"||cursorRef.current.lookup)return;
+    onExit();
+  }
+  function changeRate(value:1|0.75){
+    if(!live()||addingRef.current||cursorRef.current.phase==="finishing"||cursorRef.current.lookup)return;
+    speech.stop();setRate(value);
   }
   async function addWord(raw:string):Promise<boolean>{
     const word=raw.trim(),scope=identity,gen=generation.current;
@@ -132,14 +148,14 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
   return <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Read Aloud Shadowing" className="fixed inset-0 z-[260] flex flex-col bg-slate-50">
     <header className="shrink-0 border-b bg-white px-5 pt-[max(1rem,env(safe-area-inset-top))] pb-3">
       <div className="mx-auto flex max-w-xl items-center justify-between gap-3">
-        <button ref={backRef} type="button" onClick={()=>{if(cursorRef.current.phase==="finishing"||cursorRef.current.lookup)return;speech.stop();onExit();}} disabled={cursor.phase==="finishing"||cursor.lookup} aria-label="Return to Read Aloud" className="rounded-xl border p-3 disabled:opacity-40"><ArrowLeft size={20}/></button>
+        <button ref={backRef} type="button" onClick={leaveShadowing} disabled={cursor.phase==="finishing"||cursor.lookup} aria-label="Return to Read Aloud" className="rounded-xl border p-3 disabled:opacity-40"><ArrowLeft size={20}/></button>
         <div className="flex-1"><p className="text-xs font-black text-indigo-600">シャドーイング</p><h2 className="text-xl font-black text-slate-900">Shadowing</h2><p className="text-xs text-slate-500">{session.completed}/{session.target} full passage reads</p></div>
         <span className="rounded-xl bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-700">Sentence {sentences.length?cursor.index+1:0}/{sentences.length}</span>
       </div>
     </header>
     <main className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
       <div className="mx-auto max-w-xl space-y-4">
-        <p className="text-sm text-slate-600">Listen to this sentence, repeat it aloud, then tap Next when ready. Replay as often as you need. Nothing advances automatically.</p>
+        <p className="text-sm text-slate-600">Listen once, repeat the sentence aloud, then tap Next when ready. Each new sentence plays once. Replay as often as you need; nothing advances automatically.</p>
         {statusError&&<p className="text-xs text-slate-500">Deck colors could not be verified. Words remain neutral; tap to look up.</p>}
         <article className="rounded-2xl border bg-white p-5 space-y-2">
           <p lang="ja" className="whitespace-pre-wrap break-words text-2xl font-semibold leading-loose text-slate-900"><TappableText text={active} keyPrefix={identity+":"+cursor.index} onWordTap={tapWord} getStatus={statusReady?mining.getVerifiedWordStatus:undefined}/></p>
@@ -158,9 +174,9 @@ export default function ReadAloudShadowing({userId,identity,session,enabled,isCu
     <footer className="shrink-0 border-t bg-white px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))]">
       <div className="mx-auto max-w-xl space-y-3">
         <div className="flex items-center justify-between gap-3"><span className="text-xs font-bold text-slate-500">Playback speed</span>
-          <div className="flex rounded-xl bg-slate-100 p-1">{([1,0.75] as const).map(value=><button type="button" key={value} aria-pressed={rate===value} disabled={disabled} onClick={()=>{speech.stop();setRate(value);}} className={"rounded-lg px-3 py-2 text-xs font-bold "+(rate===value?"bg-white text-indigo-700":"text-slate-500")}>{value===1?"Normal":"Slow"}</button>)}</div>
+          <div className="flex rounded-xl bg-slate-100 p-1">{([1,0.75] as const).map(value=><button type="button" key={value} aria-pressed={rate===value} disabled={disabled} onClick={()=>changeRate(value)} className={"rounded-lg px-3 py-2 text-xs font-bold "+(rate===value?"bg-white text-indigo-700":"text-slate-500")}>{value===1?"Normal":"Slow"}</button>)}</div>
         </div>
-        {cursor.phase==="complete"?<button type="button" className={primary+" w-full"} onClick={()=>finished?onExit():commit(restartShadowPass(cursorRef.current))} disabled={!enabled}>{finished?"Back to Read Aloud":"Start next pass"}</button>:
+        {cursor.phase==="complete"?<button type="button" className={primary+" w-full"} onClick={nextPass} disabled={!enabled}>{finished?"Back to Read Aloud":"Start next pass"}</button>:
         <div className="grid grid-cols-2 gap-3"><button ref={replayRef} type="button" disabled={disabled||!active||finished} onClick={replay} className="rounded-2xl border px-3 py-3 text-sm font-black text-indigo-700 disabled:opacity-40"><RotateCcw size={17} className="inline mr-1"/>Replay</button>
           <button type="button" disabled={disabled||!active||finished} onClick={()=>void next(cursor.index)} className={primary}><SkipForward size={17} className="inline mr-1"/>{cursor.phase==="finishing"?"Saving…":cursor.index===sentences.length-1?"Finish passage":"Next"}</button></div>}
       </div>
