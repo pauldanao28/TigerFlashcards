@@ -523,10 +523,11 @@ export default function Dashboard() {
     // Accuracy is deliberately excluded from the seven-day display cache. It
     // belongs only to this fresh Home load, account and daily review cohort.
     setTodayAccuracy(null);
-    let accuracyGeneration = 0, accuracyRevoked = false;
+    let accuracyGeneration = 0, accuracyRevoked = false, accuracyEnabled = false;
+    let accuracyDay = "";
     let accuracyRefreshTimer: ReturnType<typeof setTimeout> | undefined;
     let pendingAccuracyReviews = todayAccuracyQueueState(user.id) !== "empty";
-    const accuracyScopeCurrent = () => !cancelled && !accuracyRevoked && dashboardActiveRef.current && dashboardAccountRef.current === user.id;
+    const accuracyScopeCurrent = () => accuracyEnabled && !cancelled && !accuracyRevoked && dashboardActiveRef.current && dashboardAccountRef.current === user.id;
     const invalidateAccuracy = () => { accuracyGeneration++; setTodayAccuracy(null); };
     const clearAccuracyRefresh = () => { if (accuracyRefreshTimer !== undefined) { clearTimeout(accuracyRefreshTimer); accuracyRefreshTimer = undefined; } };
     const queueState = () => todayAccuracyQueueState(user.id);
@@ -560,20 +561,45 @@ export default function Dashboard() {
     const onAccuracyOffline = () => { clearAccuracyRefresh(); invalidateAccuracy(); };
     const onAccuracyOnline = () => { invalidateAccuracy(); scheduleAccuracyRefresh(); };
     const onAccuracyVisibility = () => {
-      if (document.visibilityState === "visible" && day !== studyGoalDay()) onAccuracyOnline();
+      if (document.visibilityState === "visible" && accuracyDay !== studyGoalDay()) onAccuracyOnline();
     };
-    const {data:{subscription:accuracyAuthSubscription}}=supabase.auth.onAuthStateChange((event,session)=>{
-      if(event==="SIGNED_OUT"||event==="PASSWORD_RECOVERY"||session?.user.id!==user.id){
-        accuracyRevoked=true;clearAccuracyRefresh();invalidateAccuracy();
-      }
-    });
-    window.addEventListener(COUNT_SOURCE_UPDATED,onCountSource);
-    window.addEventListener("storage",onAccuracyStorage);
-    window.addEventListener("offline",onAccuracyOffline);
-    window.addEventListener("online",onAccuracyOnline);
-    document.addEventListener("visibilitychange",onAccuracyVisibility);
-    // Invalidate at the server-day boundary even if Home stays open overnight.
-    const accuracyDayTimer = setTimeout(onAccuracyOnline, Math.max(1, Date.parse(studyGoalBounds(day).end) - Date.now()));
+    let accuracyAuthSubscription: {unsubscribe:()=>void} | undefined;
+    let accuracyDayTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearAccuracySetup = () => {
+      accuracyEnabled = false;
+      clearAccuracyRefresh();
+      if (accuracyDayTimer !== undefined) clearTimeout(accuracyDayTimer);
+      try { accuracyAuthSubscription?.unsubscribe(); } catch { /* optional subscription */ }
+      window.removeEventListener(COUNT_SOURCE_UPDATED,onCountSource);
+      window.removeEventListener("storage",onAccuracyStorage);
+      window.removeEventListener("offline",onAccuracyOffline);
+      window.removeEventListener("online",onAccuracyOnline);
+      document.removeEventListener("visibilitychange",onAccuracyVisibility);
+    };
+    // Accuracy is an optional secondary stat: locale or platform differences
+    // must never prevent the main Home effect from reaching its existing load.
+    try {
+      // Unlike locale-formatted singaporeDay(), studyGoalDay() is always ISO.
+      accuracyDay = studyGoalDay();
+      const wait = Date.parse(studyGoalBounds(accuracyDay).end) - Date.now();
+      if (!Number.isFinite(wait)) throw Error("Accuracy day unavailable");
+      accuracyDayTimer = setTimeout(onAccuracyOnline, Math.max(1, wait));
+      accuracyAuthSubscription=supabase.auth.onAuthStateChange((event,session)=>{
+        if(event==="SIGNED_OUT"||event==="PASSWORD_RECOVERY"||session?.user.id!==user.id){
+          accuracyRevoked=true;clearAccuracyRefresh();invalidateAccuracy();
+        }
+      }).data.subscription;
+      window.addEventListener(COUNT_SOURCE_UPDATED,onCountSource);
+      window.addEventListener("storage",onAccuracyStorage);
+      window.addEventListener("offline",onAccuracyOffline);
+      window.addEventListener("online",onAccuracyOnline);
+      document.addEventListener("visibilitychange",onAccuracyVisibility);
+      accuracyEnabled = true;
+    } catch {
+      // Keep Accuracy unavailable on a browser that cannot initialize it.
+      // Partial optional setup is removed, and the core Home load continues.
+      try { clearAccuracySetup(); } catch { /* optional listener cleanup */ }
+    }
     const markStreakLoadError=()=>{
       if(cancelled||dashboardAccountRef.current!==user.id||day!==singaporeDay())return;
       const confirmed=confirmedStudyStreakRef.current;
@@ -656,15 +682,17 @@ export default function Dashboard() {
       // The legacy counter and immutable events are not written atomically;
       // mismatched or pending counts must never be turned into a percentage.
       const accuracyCurrent=()=>accuracyScopeCurrent()&&!controller.signal.aborted&&accuracyGeneration===accuracyAtStart&&today===studyGoalDay()&&today===new Date().toLocaleDateString("en-CA")&&navigator.onLine&&queueState()==="empty"&&!hasTodayReviewPersistenceFailure(user.id,today);
-      if (fresh.deck_size > 0 && canReadTodayAccuracy(fresh.daily_count, today, studyGoalDay(), accuracyCurrent())) {
-        const {start,end}=studyGoalBounds(today);
-        const signal=AbortSignal.timeout(5000);
-        void settleBeforeAbort(supabase.from("study_review_events").select("passed",{count:"exact"}).eq("user_id",user.id).gte("reviewed_at",start).lt("reviewed_at",end).limit(fresh.daily_count).abortSignal(signal),signal).then(result=>{
-          if (!accuracyCurrent() || signal.aborted) return;
-          const percent=verifiedTodayAccuracy(fresh.daily_count,result);
-          if (percent!==null) setTodayAccuracy({userId:user.id,day:today,reviewed:fresh.daily_count,percent});
-        }).catch(()=>{/* Accuracy remains unavailable; Home is already ready. */});
-      }
+      try {
+        if (fresh.deck_size > 0 && canReadTodayAccuracy(fresh.daily_count, today, studyGoalDay(), accuracyCurrent())) {
+          const {start,end}=studyGoalBounds(today);
+          const signal=AbortSignal.timeout(5000);
+          void settleBeforeAbort(supabase.from("study_review_events").select("passed",{count:"exact"}).eq("user_id",user.id).gte("reviewed_at",start).lt("reviewed_at",end).limit(fresh.daily_count).abortSignal(signal),signal).then(result=>{
+            if (!accuracyCurrent() || signal.aborted) return;
+            const percent=verifiedTodayAccuracy(fresh.daily_count,result);
+            if (percent!==null) setTodayAccuracy({userId:user.id,day:today,reviewed:fresh.daily_count,percent});
+          }).catch(()=>{/* Accuracy remains unavailable; Home is already ready. */});
+        }
+      } catch { /* Optional accuracy setup/read cannot affect the core Home load. */ }
       if(day===singaporeDay())setStreakStatus(streakMismatch&&!useConfirmed?null:{userId:user.id,day,status:useConfirmed||typeof streakResult.data==="number"?"ready":"error"});
       // A freshly observed profile can reveal another device changed the streak.
       // Never paint an older cached reconciliation over it; recheck off the load path.
@@ -694,7 +722,7 @@ export default function Dashboard() {
       } catch(error){if(!cancelled)console.error("Error checking badges:",error);}
     };
     void load().catch(err => { clearTimeout(timeout); if (!cancelled) { console.error("[dashboard load]", err); setLoadFailed(true);markStreakLoadError(); } });
-    return () => { cancelled = true; clearTimeout(timeout); clearTimeout(accuracyDayTimer); clearAccuracyRefresh(); controller.abort(); accuracyAuthSubscription.unsubscribe(); setTodayAccuracy(null); window.removeEventListener(COUNT_SOURCE_UPDATED,onCountSource); window.removeEventListener("storage",onAccuracyStorage); window.removeEventListener("offline",onAccuracyOffline); window.removeEventListener("online",onAccuracyOnline); document.removeEventListener("visibilitychange",onAccuracyVisibility); };
+    return () => { cancelled = true; clearTimeout(timeout); controller.abort(); try { clearAccuracySetup(); } catch { /* optional listener cleanup */ } setTodayAccuracy(null); };
     // Depend on user.id (a stable primitive), not the user object — Supabase's
     // onAuthStateChange emits a new object reference on every event (token refresh,
     // tab focus, etc.) even for the same session, which was re-triggering this whole
