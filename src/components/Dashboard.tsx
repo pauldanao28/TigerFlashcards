@@ -29,6 +29,8 @@ import { BADGES } from "@/lib/badges";
 import { CONFETTI_PARTICLES } from "@/lib/confetti";
 import SparkLine from "@/components/SparkLine";
 import DailyJapaneseRoutine from "@/components/DailyJapaneseRoutine";
+import DailyLearningGains from "@/components/DailyLearningGains";
+import {historyDays,parseDailyRows,type DailyRead,type DailyRows} from "@/lib/dailyLearningHistory";
 
 type JlptLevel = "N5" | "N4" | "N3" | "N2" | "N1";
 
@@ -367,9 +369,18 @@ export default function Dashboard() {
   // pickDailyQuests/questProgress derivation Today's Quests uses, just replayed
   // against each past day's signals instead of today's (see get_quest_history).
   const [questDoneDates, setQuestDoneDates] = useState<Set<string>>(new Set());
-  const [historyTab, setHistoryTab] = useState<"flashcards" | "quizzes">("flashcards");
+  const [historyTab, setHistoryTab] = useState<"flashcards" | "quizzes" | "daily">("flashcards");
+  const [historyScope,setHistoryScope]=useState<{account:string;day:string;run:number}|null>(null);
+  const [rawHistoryReviews,setRawHistoryReviews]=useState<DailyRead<DailyRows>>({status:"loading"});
+  const historyRun=useRef(0);
   const [showHistory, setShowHistory] = useState(false);
   const [showCelebration, setShowCelebration] = useState(false);
+  useEffect(()=>{
+    historyRun.current++;
+    setShowHistory(false);setShowCelebration(false);setHistoryScope(null);
+    setRawHistoryReviews({status:"loading"});
+    setDailyHistory([]);setQuizHistory([]);setQuestDoneDates(new Set());
+  },[user?.id]);
   const { friends, fetchFriends, socialToast, dismissSocialToast } = useFriendsContext();
 
   // Same 14-day history fetch that used to live on Cards (user_review_counts +
@@ -377,26 +388,39 @@ export default function Dashboard() {
   const fetchHistory = async () => {
     if (!user) return;
 
-    const fourteenDaysAgo = new Date();
-    fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 13);
-    const since = fourteenDaysAgo.toLocaleDateString("en-CA");
-
-    const [{ data: reviewData }, { data: quizData }, { data: questHistory }] = await Promise.all([
+    const account=user.id,day=studyGoalDay(),run=++historyRun.current;
+    const days=historyDays(day),since=days[13];
+    setHistoryScope({account,day,run});
+    setHistoryTab("flashcards");
+    setRawHistoryReviews({status:"loading"});
+    setDailyHistory([]);setQuizHistory([]);setQuestDoneDates(new Set());
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),10000),signal=controller.signal;
+    try {
+    const [{ data: reviewData,error:reviewError }, { data: quizData }, { data: questHistory }] = await settleBeforeAbort(Promise.all([
       supabase
         .from("user_review_counts")
         .select("study_date, count")
         .eq("user_id", user.id)
         .gte("study_date", since)
-        .order("study_date", { ascending: false }),
+        .lte("study_date",day)
+        .limit(14)
+        .order("study_date", { ascending: false }).abortSignal(signal),
       supabase
         .from("quiz_daily_stats")
         .select("study_date, quiz_type, correct, total")
         .eq("user_id", user.id)
         .gte("study_date", since)
-        .order("study_date", { ascending: false }),
-      supabase.rpc("get_quest_history", { p_days: 14 }),
-    ]);
+        .lte("study_date",day)
+        .order("study_date", { ascending: false }).abortSignal(signal),
+      supabase.rpc("get_quest_history", { p_days: 14 }).abortSignal(signal),
+    ]),signal);
 
+    if(dashboardAccountRef.current!==account||historyRun.current!==run)return;
+    try {
+      if(reviewError)throw reviewError;
+      setRawHistoryReviews({status:"ready",data:parseDailyRows(reviewData,"study_date",days)});
+    }catch{setRawHistoryReviews({status:"error"});}
     const doneDates = new Set<string>();
     for (const day of (questHistory ?? []) as (QuestProgressSource & { study_date: string })[]) {
       const quests = pickDailyQuests(day.study_date);
@@ -405,14 +429,6 @@ export default function Dashboard() {
       }
     }
     setQuestDoneDates(doneDates);
-
-    // Build full 14-day grid (newest first: index 0 = today)
-    const days: string[] = [];
-    for (let i = 0; i < 14; i++) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      days.push(d.toLocaleDateString("en-CA"));
-    }
 
     // Pad vocab to full 14 days (0 for days with no reviews)
     const vocabMap = new Map((reviewData ?? []).map((r) => [r.study_date, r.count]));
@@ -428,6 +444,9 @@ export default function Dashboard() {
       const pct = (type: string) => (d[type]?.total ? Math.round((d[type].correct / d[type].total) * 100) : null);
       return { study_date: date, reading: pct("reading"), listening: pct("listening"), grammar: pct("grammar") };
     }));
+    } catch {
+      if(dashboardAccountRef.current===account&&historyRun.current===run)setRawHistoryReviews({status:"error"});
+    } finally {clearTimeout(timeout);controller.abort();}
   };
 
   // Study can finish its last review after the recap is dismissed or Home opens.
@@ -1047,7 +1066,7 @@ export default function Dashboard() {
           </div>
           <DailyJapaneseRoutine embedded reviewsToday={daily_count} reviewGoal={REVIEW_TARGET} />
           <button
-            onClick={() => { fetchHistory(); setShowCelebration(true); }}
+            onClick={() => { void fetchHistory(); setShowCelebration(true); }}
             className="w-full flex items-center justify-between mt-4 pt-3 border-t border-slate-100 active:scale-[0.99] transition-all"
           >
             <span className="flex items-center gap-1.5 text-xs font-bold text-indigo-600">
@@ -1480,7 +1499,7 @@ export default function Dashboard() {
       })()}
 
       {/* --- Daily Activity Overlay --- */}
-      {showHistory && (
+      {showHistory && historyScope && historyScope.account===user?.id && (
         <div className="fixed inset-0 z-[220] flex items-center justify-center p-4 sm:p-6">
           <div
             className="absolute inset-0 bg-slate-900/40 backdrop-blur-xl animate-in fade-in duration-300"
@@ -1495,7 +1514,11 @@ export default function Dashboard() {
                     ✨ Activity Log
                   </h3>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    onClick={() => setHistoryTab("daily")}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-black uppercase tracking-widest transition-all ${historyTab === "daily" ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-400 hover:bg-slate-200"}`}
+                  >Daily</button>
                   <button
                     onClick={() => setHistoryTab("flashcards")}
                     className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-black uppercase tracking-widest transition-all ${historyTab === "flashcards" ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-400 hover:bg-slate-200"}`}
@@ -1518,7 +1541,8 @@ export default function Dashboard() {
               </button>
             </div>
 
-            <div className="p-8 md:p-10 overflow-y-auto custom-scrollbar">
+            <div className={`${historyTab==="daily"?"p-4 sm:p-6":"p-8 md:p-10"} overflow-y-auto custom-scrollbar`}>
+              <DailyLearningGains key={historyScope.run} account={historyScope.account} today={historyScope.day} visible={historyTab==="daily"} reviews={rawHistoryReviews}/>
               {historyTab === "flashcards" && (
                 <>
                   <div className="relative bg-slate-50/50 rounded-[2.5rem] p-6 border border-slate-100 mb-8">
