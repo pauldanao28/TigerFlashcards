@@ -30,7 +30,7 @@ import { CONFETTI_PARTICLES } from "@/lib/confetti";
 import SparkLine from "@/components/SparkLine";
 import DailyJapaneseRoutine from "@/components/DailyJapaneseRoutine";
 import DailyLearningGains from "@/components/DailyLearningGains";
-import {historyDays,parseDailyRows,type DailyRead,type DailyRows} from "@/lib/dailyLearningHistory";
+import {historyDays,historyChartLabel,historyReadIsCurrent,parseDailyRows,resolveHistorySelection,watchHistoryDay,type DailyRead,type DailyRows} from "@/lib/dailyLearningHistory";
 
 type JlptLevel = "N5" | "N4" | "N3" | "N2" | "N1";
 
@@ -373,35 +373,42 @@ export default function Dashboard() {
   const [historyScope,setHistoryScope]=useState<{account:string;day:string;run:number}|null>(null);
   const [rawHistoryReviews,setRawHistoryReviews]=useState<DailyRead<DailyRows>>({status:"loading"});
   const historyRun=useRef(0);
+  const historyController=useRef<AbortController|null>(null);
+  const [historySelection,setHistorySelection]=useState<string|null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const [showCelebration, setShowCelebration] = useState(false);
   useEffect(()=>{
-    historyRun.current++;
+    historyRun.current++;historyController.current?.abort();
+    setHistorySelection(null);
     setShowHistory(false);setShowCelebration(false);setHistoryScope(null);
     setRawHistoryReviews({status:"loading"});
     setDailyHistory([]);setQuizHistory([]);setQuestDoneDates(new Set());
+    return ()=>{historyRun.current++;historyController.current?.abort()};
   },[user?.id]);
   const { friends, fetchFriends, socialToast, dismissSocialToast } = useFriendsContext();
 
   // Same 14-day history fetch that used to live on Cards (user_review_counts +
   // quiz_daily_stats — small per-day aggregates, not the full deck).
-  const fetchHistory = async () => {
-    if (!user) return;
+  const fetchHistory = useCallback(async (resetView=true) => {
+    if (!user?.id||dashboardAccountRef.current!==user.id) return;
 
     const account=user.id,day=studyGoalDay(),run=++historyRun.current;
+    const current=()=>historyReadIsCurrent({account,day,run},dashboardAccountRef.current,studyGoalDay(),historyRun.current);
     const days=historyDays(day),since=days[13];
     setHistoryScope({account,day,run});
-    setHistoryTab("flashcards");
+    if(resetView){setHistoryTab("flashcards");setHistorySelection(null)}
+    else setHistorySelection(previous=>resolveHistorySelection(previous,day)===day?null:previous);
     setRawHistoryReviews({status:"loading"});
     setDailyHistory([]);setQuizHistory([]);setQuestDoneDates(new Set());
-    const controller=new AbortController();
+    historyController.current?.abort();
+    const controller=new AbortController();historyController.current=controller;
     const timeout=setTimeout(()=>controller.abort(),10000),signal=controller.signal;
     try {
     const [{ data: reviewData,error:reviewError }, { data: quizData }, { data: questHistory }] = await settleBeforeAbort(Promise.all([
       supabase
         .from("user_review_counts")
         .select("study_date, count")
-        .eq("user_id", user.id)
+        .eq("user_id", account)
         .gte("study_date", since)
         .lte("study_date",day)
         .limit(14)
@@ -409,14 +416,15 @@ export default function Dashboard() {
       supabase
         .from("quiz_daily_stats")
         .select("study_date, quiz_type, correct, total")
-        .eq("user_id", user.id)
+        .eq("user_id", account)
         .gte("study_date", since)
         .lte("study_date",day)
         .order("study_date", { ascending: false }).abortSignal(signal),
       supabase.rpc("get_quest_history", { p_days: 14 }).abortSignal(signal),
     ]),signal);
 
-    if(dashboardAccountRef.current!==account||historyRun.current!==run)return;
+    if(!current())return;
+    if(signal.aborted)throw Error("History read expired");
     try {
       if(reviewError)throw reviewError;
       setRawHistoryReviews({status:"ready",data:parseDailyRows(reviewData,"study_date",days)});
@@ -445,9 +453,19 @@ export default function Dashboard() {
       return { study_date: date, reading: pct("reading"), listening: pct("listening"), grammar: pct("grammar") };
     }));
     } catch {
-      if(dashboardAccountRef.current===account&&historyRun.current===run)setRawHistoryReviews({status:"error"});
-    } finally {clearTimeout(timeout);controller.abort();}
-  };
+      if(current())setRawHistoryReviews({status:"error"});
+    } finally {
+      clearTimeout(timeout);controller.abort();
+      if(historyController.current===controller)historyController.current=null;
+    }
+  },[user?.id]);
+  useEffect(()=>{
+    if(!active||(!showHistory&&!showCelebration)||!historyScope||historyScope.account!==user?.id)return;
+    const watcher=watchHistoryDay(historyScope.day,studyGoalDay,()=>{void fetchHistory(false)});
+    const resume=()=>{if(document.visibilityState==="visible")watcher.wake()};
+    window.addEventListener("focus",resume);document.addEventListener("visibilitychange",resume);
+    return ()=>{watcher.close();window.removeEventListener("focus",resume);document.removeEventListener("visibilitychange",resume)};
+  },[active,showHistory,showCelebration,historyScope,user?.id,fetchHistory]);
 
   // Study can finish its last review after the recap is dismissed or Home opens.
   // Paint only an authoritative, current-account/day result, without refetching
@@ -1542,7 +1560,7 @@ export default function Dashboard() {
             </div>
 
             <div className={`${historyTab==="daily"?"p-4 sm:p-6":"p-8 md:p-10"} overflow-y-auto custom-scrollbar`}>
-              <DailyLearningGains key={historyScope.run} account={historyScope.account} today={historyScope.day} visible={historyTab==="daily"} reviews={rawHistoryReviews}/>
+              <DailyLearningGains key={historyScope.run} account={historyScope.account} today={historyScope.day} selection={historySelection} onSelection={setHistorySelection} visible={historyTab==="daily"} reviews={rawHistoryReviews}/>
               {historyTab === "flashcards" && (
                 <>
                   <div className="relative bg-slate-50/50 rounded-[2.5rem] p-6 border border-slate-100 mb-8">
@@ -1573,10 +1591,10 @@ export default function Dashboard() {
                             </div>
                             <div className="mt-4 flex flex-col items-center">
                               <span className={`text-[8px] font-black uppercase tracking-tighter ${isToday ? "text-indigo-600" : "text-slate-400"}`}>
-                                {new Date(day.study_date).toLocaleDateString("en-SG", { weekday: "short" })}
+                                {historyChartLabel(day.study_date).weekday}
                               </span>
                               <span className="text-[7px] font-bold text-slate-300 mt-0.5">
-                                {new Date(day.study_date).getDate()}
+                                {historyChartLabel(day.study_date).day}
                               </span>
                               {/* All 3 of that day's quests completed — same derivation Today's
                                   Quests uses, replayed against that day's signals. */}

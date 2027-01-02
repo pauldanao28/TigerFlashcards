@@ -5,7 +5,7 @@ import {ChevronLeft,ChevronRight} from "lucide-react";
 import {useRoutineCount} from "@/context/RoutineCountContext";
 import {createScopedReadClient,supabase} from "@/lib/supabase";
 import {scopedReadToken,settleBeforeAbort} from "@/lib/cardsCriticalRead";
-import {dailyRecorded,FIRST_FULL_SKILL_DAY,HISTORY_SKILLS,historyDays,parseDailyRows,parseSkillHistory,shiftHistoryDay,type DailyRead,type DailyRows,type HistoryCounts} from "@/lib/dailyLearningHistory";
+import {dailyRecorded,FIRST_FULL_SKILL_DAY,HISTORY_SKILLS,historyDays,parseDailyRows,parseSkillHistory,resolveHistorySelection,shiftHistoryDay,type DailyRead,type DailyRows,type HistoryCounts} from "@/lib/dailyLearningHistory";
 
 const dayFormat=new Intl.DateTimeFormat("en-SG",{weekday:"short",day:"numeric",month:"short",timeZone:"UTC"});
 const shortFormat=new Intl.DateTimeFormat("en-SG",{day:"numeric",month:"short",timeZone:"UTC"});
@@ -59,17 +59,18 @@ function display(read:DailyRead<DailyRows>,day:string){
   return dailyRecorded(read,day)?.toLocaleString("en-SG")??"—";
 }
 
-export default function DailyLearningGains({account,today,visible,reviews}:{
-  account:string;today:string;visible:boolean;reviews:DailyRead<DailyRows>;
+export default function DailyLearningGains({account,today,selection,onSelection,visible,reviews}:{
+  account:string;today:string;selection:string|null;onSelection:(day:string|null)=>void;visible:boolean;reviews:DailyRead<DailyRows>;
 }){
   const routine=useRoutineCount();
-  const [selected,setSelected]=useState(today);
+  const selected=resolveHistorySelection(selection,today);
+  const select=(day:string)=>onSelection(day===today?null:day);
   const days=historyDays(today);
   const [mastery,setMastery]=useState<DailyRead<DailyRows>>(waiting);
   const [skills,setSkills]=useState<Record<string,DailyRead<HistoryCounts>>>({});
   const lane=useRef<ReturnType<typeof makeHistoryLane>|null>(null);
   const attempted=useRef(new Set<string>());
-  // Component is keyed by account + modal start, so a changed account cannot display data.
+  // Keyed by parent history run; a new day/account resets old read lanes.
   useEffect(()=>{
     let current:ReturnType<typeof makeHistoryLane>;
     try{current=makeHistoryLane(account)}catch{setMastery({status:"error"});return}
@@ -107,13 +108,13 @@ export default function DailyLearningGains({account,today,visible,reviews}:{
     routine.status==="error"?"Today's activity totals are unavailable.":"";
   return <section hidden={!visible} aria-label="Daily learning gains" className="space-y-4">
     <div className="flex items-center justify-between gap-2">
-      <button type="button" aria-label="Previous day" disabled={selected===days[13]} onClick={()=>setSelected(d=>shiftHistoryDay(days,d,1))} className="p-2 rounded-xl bg-slate-100 text-slate-700 disabled:opacity-30"><ChevronLeft size={18}/></button>
+      <button type="button" aria-label="Previous day" disabled={selected===days[13]} onClick={()=>select(shiftHistoryDay(days,selected,1))} className="p-2 rounded-xl bg-slate-100 text-slate-700 disabled:opacity-30"><ChevronLeft size={18}/></button>
       <h4 className="text-sm font-black text-slate-800 text-center">{selected===today?"Today · ":""}{dayFormat.format(new Date(selected+"T00:00:00Z"))}</h4>
-      <button type="button" aria-label="Next day" disabled={selected===today} onClick={()=>setSelected(d=>shiftHistoryDay(days,d,-1))} className="p-2 rounded-xl bg-slate-100 text-slate-700 disabled:opacity-30"><ChevronRight size={18}/></button>
+      <button type="button" aria-label="Next day" disabled={selected===today} onClick={()=>select(shiftHistoryDay(days,selected,-1))} className="p-2 rounded-xl bg-slate-100 text-slate-700 disabled:opacity-30"><ChevronRight size={18}/></button>
     </div>
     <div className="grid grid-cols-7 gap-1" aria-label="Last 14 Singapore days">
       {[...days].reverse().map(day=><button type="button" key={day} aria-pressed={day===selected} aria-label={dayFormat.format(new Date(day+"T00:00:00Z"))}
-        onClick={()=>setSelected(day)} className={`min-h-10 rounded-xl text-[10px] leading-tight font-bold px-0.5 ${day===selected?"bg-indigo-600 text-white":"bg-slate-100 text-slate-600"}`}>{shortFormat.format(new Date(day+"T00:00:00Z"))}</button>)}
+        onClick={()=>select(day)} className={`min-h-10 rounded-xl text-[10px] leading-tight font-bold px-0.5 ${day===selected?"bg-indigo-600 text-white":"bg-slate-100 text-slate-600"}`}>{shortFormat.format(new Date(day+"T00:00:00Z"))}</button>)}
     </div>
     <div className="grid grid-cols-2 gap-2">
       <div className="rounded-2xl bg-slate-50 p-3"><p className="text-xs text-slate-500 font-bold">Reviews recorded</p><p className="font-black text-lg text-indigo-700 tabular-nums">{display(reviews,selected)}</p><p className="text-[10px] text-slate-500">Review attempts, not unique cards.</p></div>
